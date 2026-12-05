@@ -43,6 +43,12 @@ let stateUpdatedAt = 0;    // когда состояние менялось (м
 let lastSavedAt = 0;       // когда последний раз писали в файл
 let saveTimer = null;
 let pendingSave = false;
+// После «Новая сессия» короткое окно, в которое клиентские копии не принимаются:
+// иначе подключённые клиенты тут же «воскрешают» стёртую игру своей локальной копией.
+let ignoreClientStateUntil = 0;
+// ...но САМ инициатор сброса (мастер) своим свежим состоянием исключение —
+// без этого его client-state отклонялся бы, и «Новая сессия» не могла начаться.
+let resetOriginWs = null;
 
 function loadSave(){
   try{
@@ -244,11 +250,17 @@ async function flushCloud(){
   }
   const keys = Array.from(dirtyKeys);
   dirtyKeys.clear();
+  // «__reset» = мастер стёр игру: пишем через set(), а не update(), чтобы в облаке
+  // гарантированно исчезли ключи прошлой сессии (tokens, fog, chat и т.д.)
+  const isWipe = keys.indexOf("__reset") >= 0;
   try{
-    if(!gameState){
-      await fbRef.set(null);
+    if(!gameState || isWipe){
+      const payload = gameState
+        ? Object.assign({ _meta: { version: stateVersion, updatedAt: stateUpdatedAt } }, gameState)
+        : null;
+      await fbRef.set(payload);
       lastCloudWriteAt = Date.now();
-      log("☁ В облаке очищено (новая сессия)");
+      log(isWipe ? "☁ В облаке перезаписано после новой сессии" : "☁ В облаке очищено (новая сессия)");
       return;
     }
     const patch = { _meta: { version: stateVersion, updatedAt: stateUpdatedAt } };
@@ -319,8 +331,12 @@ function isClientStateNewer(clientVersion, clientUpdatedAt){
   return false;
 }
 
-function adoptClientState(state, version, updatedAt, source){
+function adoptClientState(state, version, updatedAt, source, allowDuringReset){
   if(!state || typeof state !== "object") return false;
+  if(!allowDuringReset && Date.now() < ignoreClientStateUntil){
+    log("↻ Состояние отклонено: недавно была новая сессия (защита от воскрешения старой игры)");
+    return false;
+  }
   if(!isClientStateNewer(version, updatedAt)) return false;
   gameState = state;
   stateVersion = Math.max(stateVersion + 1, parseInt(version) || 0);
@@ -331,7 +347,9 @@ function adoptClientState(state, version, updatedAt, source){
   return true;
 }
 
-const REPLACE_KEYS = new Set(["tokens","players","fog","drawings","board","music","settings","chat","characters"]);
+// music специально НЕ входит в REPLACE_KEYS: патчи play/stop приходят без tracks,
+// и полная замена стирала бы треки. Музыка мержится поверхностно (Object.assign ниже).
+const REPLACE_KEYS = new Set(["tokens","players","fog","drawings","board","settings","chat","characters"]);
 
 function applyPatchToState(patch){
   if(!patch || typeof patch !== "object") return;
@@ -385,11 +403,22 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 50 * 1024 * 1024 });
 
 // ---------- WebSocket ----------
-function stateMessage(){
-  return { type: "server-state", state: gameState, version: stateVersion, updatedAt: stateUpdatedAt };
+/**
+ * Чат для конкретного подключения: приватные сообщения (pm) видит только мастер
+ * и сам отправитель — остальным они не отдаются ни в реальном времени, ни в состоянии.
+ */
+function chatFor(ws){
+  const chat = (gameState && Array.isArray(gameState.chat)) ? gameState.chat : [];
+  if(ws && ws.role === "master") return chat;
+  const pid = ws && ws.playerId;
+  return chat.filter(m=> !m || m.type !== "pm" || (pid && m.fromId === pid));
+}
+function stateMessage(ws){
+  const st = gameState ? Object.assign({}, gameState, { chat: chatFor(ws) }) : null;
+  return { type: "server-state", state: st, version: stateVersion, updatedAt: stateUpdatedAt };
 }
 function send(ws, obj){ try{ ws.send(JSON.stringify(obj)); }catch(e){} }
-function sendState(ws){ send(ws, stateMessage()); }
+function sendState(ws){ send(ws, stateMessage(ws)); }
 function broadcast(data, exceptWs){
   const msg = typeof data === "string" ? data : JSON.stringify(data);
   wss.clients.forEach(client=>{
@@ -398,7 +427,11 @@ function broadcast(data, exceptWs){
     }
   });
 }
-function broadcastState(exceptWs){ broadcast(stateMessage(), exceptWs); }
+function broadcastState(exceptWs){
+  wss.clients.forEach(client=>{
+    if(client !== exceptWs && client.readyState === 1) sendState(client);
+  });
+}
 
 function activeClients(){
   let n = 0;
@@ -420,6 +453,8 @@ setInterval(()=>{ saveNow(); scheduleCloudSave(); }, SAVE_EVERY_MS);
 
 wss.on("connection", async (ws)=>{
   ws.isAlive = true;
+  ws.role = null;       // "master" узнаём из presence — для фильтра приватных сообщений
+  ws.playerId = null;
   ws.on("pong", heartbeat);
   try{ await bootPromise; }catch(e){}
 
@@ -439,15 +474,19 @@ wss.on("connection", async (ws)=>{
 
       // Новый протокол: клиент предлагает своё состояние
       case "client-state": {
-        const adopted = adoptClientState(m.state, m.version, m.updatedAt, "клиентом");
+        const adopted = adoptClientState(m.state, m.version, m.updatedAt, "клиентом", ws === resetOriginWs);
         if(adopted) broadcastState(ws);
+        else if(Date.now() < ignoreClientStateUntil){
+          // Идёт новая сессия: отвечаем state-reset, чтобы клиент не «воскрешал» игру
+          send(ws, { type:"state-reset", version: stateVersion, updatedAt: stateUpdatedAt });
+        }
         else sendState(ws);   // у сервера свежее — отдаём его
         return;
       }
 
       // Старый протокол: full-state от мастера (принимаем как предложение состояния)
       case "full-state": {
-        const adopted = adoptClientState(m.state, m.version, m.updatedAt, "full-state");
+        const adopted = adoptClientState(m.state, m.version, m.updatedAt, "full-state", ws === resetOriginWs);
         if(adopted) broadcastState(ws);
         return;
       }
@@ -469,16 +508,32 @@ wss.on("connection", async (ws)=>{
           if(gameState.chat.length > 200) gameState.chat = gameState.chat.slice(-200);
           touchState();
           markDirty(["chat"]);
-          broadcast(raw.toString(), ws);
+          if(m.msg.type === "pm"){
+            // Приватное сообщение: ретранслируем только мастеру (и на другие устройства
+            // отправителя). Остальные клиенты его не получают.
+            const rawMsg = raw.toString();
+            wss.clients.forEach(c=>{
+              if(c === ws || c.readyState !== 1) return;
+              if(c.role === "master" || (c.playerId && c.playerId === m.msg.fromId)){
+                try{ c.send(rawMsg); }catch(e){}
+              }
+            });
+          } else {
+            broadcast(raw.toString(), ws);
+          }
         }
         return;
 
       case "presence":
         if(m.player && m.player.id){
+          if(m.player.role === "master"){ ws.role = "master"; ws.playerId = m.player.id; }
+          else if(!ws.playerId){ ws.playerId = m.player.id; }
           if(!gameState) gameState = {};
           if(!gameState.players) gameState.players = {};
           gameState.players[m.player.id] = Object.assign(gameState.players[m.player.id] || {}, m.player);
-          touchState();
+          // ВАЖНО: presence — это лишь «пинг» жизни, он НЕ поднимает версию состояния.
+          // Иначе версия сервера уползает вперёд (каждые 10с на клиента) и client-state
+          // от мастера (загрузка музыки/карты) начинает отклоняться как «устаревший».
           markDirty(["players"]);
           broadcast(raw.toString(), ws);
         }
@@ -512,10 +567,13 @@ wss.on("connection", async (ws)=>{
         gameState = null;
         stateVersion++;
         stateUpdatedAt = Date.now();
+        ignoreClientStateUntil = Date.now() + 5000;   // не даём клиентам воскресить старую игру
+        resetOriginWs = ws;                            // но сам мастер может тут же выложить чистое состояние
         scheduleSave();
         markDirty(["__reset"]);
         log(`🧹 Состояние сброшено мастером, версия ${stateVersion}`);
-        broadcastState();
+        // Клиентам говорим явно: игра стёрта, локальные копии НЕ отдавать
+        broadcast({ type:"state-reset", version: stateVersion, updatedAt: stateUpdatedAt }, ws);
         return;
 
       default:

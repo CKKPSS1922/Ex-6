@@ -942,7 +942,20 @@ function loadState(){
   }catch(e){ return defaultState(); }
 }
 function saveState(){
-  try{ localStorage.setItem(STORE_KEY, JSON.stringify(state)); }catch(e){ console.warn("save failed",e); }
+  try{ localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+  catch(e){
+    // Не влезло (в состоянии мегабайты dataURL у музыки) — сохраняем без данных треков,
+    // чтобы квота не ломала сохранение ОСТАЛЬНОГО состояния. Имена треков остаются,
+    // сами данные подтянутся с сервера.
+    try{
+      const slim = Object.assign({}, state, {
+        music: Object.assign({}, state.music, {
+          tracks: (state.music.tracks||[]).map(t=>({id:t.id, name:t.name, data:null}))
+        })
+      });
+      localStorage.setItem(STORE_KEY, JSON.stringify(slim));
+    }catch(e2){ console.warn("save failed", e2); }
+  }
   saveMeta();
 }
 function saveMeta(){
@@ -1073,6 +1086,8 @@ function broadcast(msg){
   if(chan){ try{ chan.postMessage(msg); }catch(e){} }
 }
 
+let _seenChatIds = new Set();  // id уже обработанных сообщений чата (защита от дублей WS+BroadcastChannel)
+
 function handleMessage(m){
   if(!m || !m.type) return;
   switch(m.type){
@@ -1084,6 +1099,9 @@ function handleMessage(m){
         adoptServerState(m.state, sv, su);
       } else if(m.state){
         pushLocalState("наша копия свежее серверной");
+      } else if(su && (Date.now() - su) < 60000){
+        // Сервер недавно намеренно стёр игру (новая сессия) — НЕ воскрешаем свою копию
+        handleSessionWipe(sv, su);
       } else if(hasLocalWorld()){
         pushLocalState("на сервере пусто — отдаём свою игру");
       } else {
@@ -1095,6 +1113,10 @@ function handleMessage(m){
       }
       break;
     }
+    case "state-reset":
+      // Мастер начал новую сессию: сервер стёр игру, локальную копию не отдаём
+      handleSessionWipe(parseInt(m.version) || 0, parseInt(m.updatedAt) || 0);
+      break;
     case "state-patch":
       applyPatch(m.patch, false);
       // Если пришло обновление музыки — попробуем сыграть pending-команду или подхватить текущую
@@ -1168,6 +1190,12 @@ function handleMessage(m){
       break;
     }
     case "chat":
+      // Дедупликация: при открытых нескольких вкладках сообщение приходит и по WS, и по BroadcastChannel
+      if(m.msg && m.msg.id){
+        if(_seenChatIds.has(m.msg.id)) break;
+        _seenChatIds.add(m.msg.id);
+        if(_seenChatIds.size > 400) _seenChatIds = new Set(Array.from(_seenChatIds).slice(-200));
+      }
       state.chat.push(m.msg);
       if(state.chat.length>200) state.chat = state.chat.slice(-200);
       saveState();
@@ -1217,6 +1245,7 @@ async function alertKicked(byName){
   // Останавливаем музыку и уходим в меню
   if(audioEl){ try{ audioEl.pause(); }catch(e){} }
   role = null; me = null;
+  stopHeartbeat();
   selectedFogPlayers.clear();
   bgImage = null;
   try{ localStorage.removeItem(STORE_KEY); }catch(e){}
@@ -1233,9 +1262,45 @@ async function alertKicked(byName){
   await dlgAlert("🚫 Вы были выгнаны", `Мастер ${byName||""} выгнал вас из игры`);
 }
 
+/**
+ * Мастер начал новую сессию — сервер стёр игру.
+ * НЕ отдаём свою старую копию (иначе она «воскресит» удалённую игру),
+ * локальную доску чистим, персонажей оставляем для быстрого возврата.
+ */
+function handleSessionWipe(sv, su){
+  const keepChars = state && state.characters ? state.characters : {};
+  state = defaultState();
+  state.characters = keepChars;
+  stateVersion = parseInt(sv) || 0;
+  stateUpdatedAt = parseInt(su) || 0;
+  saveState();
+  invalidateFogCache();
+  _lastBgSrc = null;
+  bgImage = null;
+  if(role){
+    // Мы были в игре — возвращаемся в меню с уведомлением
+    if(audioEl){ try{ audioEl.pause(); }catch(e){} }
+    role = null; me = null;
+    stopHeartbeat();
+    selectedFogPlayers.clear();
+    document.getElementById("app").classList.remove("show");
+    document.getElementById("masterTools").style.display="none";
+    document.getElementById("playerTools").style.display="none";
+    document.getElementById("pmToggleWrap").style.display="none";
+    document.getElementById("menu").style.display = "flex";
+    updateSaveBadge();
+    updateResumeBox();
+    dlgAlert("🆕 Новая сессия", "Мастер начал новую сессию — доска очищена.\nВернуться можно кнопкой своего персонажа в меню.");
+  } else {
+    updateSaveBadge();
+    updateResumeBox();
+  }
+}
+
 function applyPatch(patch, doBroadcast=true){
   // Ключи, которые мы всегда полностью ЗАМЕНЯЕМ, а не мёржим (иначе удалённые элементы не исчезают у других)
-  const REPLACE_KEYS = new Set(["tokens","players","fog","drawings","board","music","settings","chat","characters"]);
+  // music специально НЕ входит: патчи play/stop приходят без tracks, полная замена стёрла бы треки
+  const REPLACE_KEYS = new Set(["tokens","players","fog","drawings","board","settings","chat","characters"]);
   for(const k of Object.keys(patch)){
     if(patch[k]===null) delete state[k];
     else if(REPLACE_KEYS.has(k)) state[k] = patch[k]; // ← полная замена
@@ -1428,11 +1493,16 @@ function applySavePayload(data){
   state = normalizeState(incoming);
   stateVersion = Math.max(stateVersion, parseInt(data && data.version) || 0) + 1;
   stateUpdatedAt = Date.now();
-  saveState();
   invalidateFogCache();
   _lastBgSrc = null;
   bgImage = null;
-  broadcast({ type:"client-state", state: state, version: stateVersion, updatedAt: stateUpdatedAt });
+  // Рассылаем всем ключи патчем (без привязки к версии): client-state мог быть бы
+  // отклонён сервером как «устаревший», и сейв молча не дошёл бы до игроков
+  applyPatch({
+    tokens: state.tokens, players: state.players, fog: state.fog,
+    drawings: state.drawings, board: state.board, music: state.music,
+    settings: state.settings, chat: state.chat, characters: state.characters
+  });
   renderAll();
   updateSaveBadge();
   updateResumeBox();
@@ -2264,7 +2334,14 @@ function enterApp(){
   }, 500);
 
   // Heartbeat: каждые 10 секунд шлём своё присутствие, чтобы нас не считали офлайн
-  setInterval(()=>{
+  startHeartbeat();
+}
+
+// Heartbeat присутствия — один таймер на сессию (иначе при повторных входах их накапливается куча)
+let _heartbeatTimer = null;
+function startHeartbeat(){
+  stopHeartbeat();
+  _heartbeatTimer = setInterval(()=>{
     if(!me) return;
     if(state.players[me.id]){
       state.players[me.id].online = Date.now();
@@ -2274,6 +2351,9 @@ function enterApp(){
     renderPlayers();
     renderFogPlayerSelect();
   }, 10000);
+}
+function stopHeartbeat(){
+  if(_heartbeatTimer){ clearInterval(_heartbeatTimer); _heartbeatTimer = null; }
 }
 
 // Считаем игрока онлайн, если он «пинговал» за последние 30 секунд
@@ -2364,6 +2444,7 @@ function initBoard(){
   applyTransform();
 }
 
+let _boardSizeInitialized = false;  // первый вызов лишь инициализирует DOM, без патча и уведомления
 function resizeBoard(){
   const w = state.board.w, h = state.board.h;
   // Меняем размер только если он реально изменился: иначе каждая перерисовка
@@ -2384,10 +2465,11 @@ function resizeBoard(){
   drawDrawings();
   drawFog();
   renderTokens();
-  if(changed){
+  if(changed && _boardSizeInitialized){
     applyPatch({board: state.board});
     showNotice(`Размер поля: ${w}×${h} px`);
   }
+  _boardSizeInitialized = true;
 }
 
 function drawBackground(){
@@ -2428,6 +2510,13 @@ function drawGrid(){
   
   const s = styles[style] || styles.default;
   
+  // Детерминированный «случайный» шум по координатам клетки: с обычным Math.random()
+  // деревья/ракушки/снежинки «прыгали» бы при каждой перерисовке доски
+  const cellRnd = (cx, cy, salt)=>{
+    const n = Math.sin(cx*12.9898 + cy*78.233 + salt*37.719) * 43758.5453;
+    return n - Math.floor(n);
+  };
+  
   // Заливка фона для стилей с фоном
   if(s.fill){
     ctx.fillStyle = s.fill;
@@ -2450,9 +2539,10 @@ function drawGrid(){
     ctx.fillStyle = "rgba(34,100,34,.4)";
     for(let gx=0;gx<w;gx+=g){
       for(let gy=0;gy<h;gy+=g){
-        if(Math.random()<0.15){
-          const tx = gx + Math.random()*g*0.6 + g*0.2;
-          const ty = gy + Math.random()*g*0.6 + g*0.2;
+        const r1=cellRnd(gx,gy,1), r2=cellRnd(gx,gy,2), r3=cellRnd(gx,gy,3);
+        if(r1<0.15){
+          const tx = gx + r2*g*0.6 + g*0.2;
+          const ty = gy + r3*g*0.6 + g*0.2;
           drawTree(ctx, tx, ty, g*0.3);
         }
       }
@@ -2462,11 +2552,12 @@ function drawGrid(){
     ctx.fillStyle = "rgba(200,180,140,.5)";
     for(let gx=0;gx<w;gx+=g){
       for(let gy=0;gy<h;gy+=g){
-        if(Math.random()<0.1){
-          const tx = gx + Math.random()*g*0.8 + g*0.1;
-          const ty = gy + Math.random()*g*0.8 + g*0.1;
+        const r1=cellRnd(gx,gy,1), r2=cellRnd(gx,gy,2), r3=cellRnd(gx,gy,3), r4=cellRnd(gx,gy,4);
+        if(r1<0.1){
+          const tx = gx + r2*g*0.8 + g*0.1;
+          const ty = gy + r3*g*0.8 + g*0.1;
           ctx.beginPath();
-          ctx.arc(tx, ty, Math.random()*3+1, 0, Math.PI*2);
+          ctx.arc(tx, ty, r4*3+1, 0, Math.PI*2);
           ctx.fill();
         }
       }
@@ -2485,9 +2576,10 @@ function drawGrid(){
     ctx.fillStyle = "rgba(100,180,100,.3)";
     for(let gx=0;gx<w;gx+=g){
       for(let gy=0;gy<h;gy+=g){
-        if(Math.random()<0.08){
-          const tx = gx + Math.random()*g*0.8 + g*0.1;
-          const ty = gy + Math.random()*g*0.8 + g*0.1;
+        const r1=cellRnd(gx,gy,1), r2=cellRnd(gx,gy,2), r3=cellRnd(gx,gy,3);
+        if(r1<0.08){
+          const tx = gx + r2*g*0.8 + g*0.1;
+          const ty = gy + r3*g*0.8 + g*0.1;
           ctx.beginPath();
           ctx.ellipse(tx, ty, g*0.15, g*0.1, 0, 0, Math.PI*2);
           ctx.fill();
@@ -2499,10 +2591,11 @@ function drawGrid(){
     ctx.fillStyle = "rgba(255,255,255,.6)";
     for(let gx=0;gx<w;gx+=g){
       for(let gy=0;gy<h;gy+=g){
-        if(Math.random()<0.12){
-          const tx = gx + Math.random()*g*0.8 + g*0.1;
-          const ty = gy + Math.random()*g*0.8 + g*0.1;
-          drawSnowflake(ctx, tx, ty, Math.random()*3+2);
+        const r1=cellRnd(gx,gy,1), r2=cellRnd(gx,gy,2), r3=cellRnd(gx,gy,3), r4=cellRnd(gx,gy,4);
+        if(r1<0.12){
+          const tx = gx + r2*g*0.8 + g*0.1;
+          const ty = gy + r3*g*0.8 + g*0.1;
+          drawSnowflake(ctx, tx, ty, r4*3+2);
         }
       }
     }
@@ -2512,7 +2605,7 @@ function drawGrid(){
     ctx.lineWidth = 1.5;
     for(let gx=0;gx<w;gx+=g){
       for(let gy=0;gy<h;gy+=g){
-        if(Math.random()<0.2){
+        if(cellRnd(gx,gy,1)<0.2){
           const tx = gx + g*0.5;
           const ty = gy + g*0.5;
           const len = g*0.3;
@@ -2676,7 +2769,7 @@ function invalidateFogCache(){ _fogCanvasCache = {}; }
 function drawFog(){
   const ctx = fogCanvas.getContext("2d");
   ctx.clearRect(0,0,fogCanvas.width,fogCanvas.height);
-  if(role==="master") return; // мастер не видит тумана
+  if(role==="master" || !me) return; // мастер не видит тумана; без входа рисовать нечего
   const cv = buildFogCanvas(me.id);
   _fogCanvasCache[me.id] = cv;
   ctx.globalAlpha = 0.95;
@@ -2746,7 +2839,7 @@ function renderTokens(){
 // ---------- Drag токенов ----------
 let lastMoveBcast = 0;
 function setupTokenDrag(el, t){
-  const canMove = (role==="master") || (t.ownerId===me.id);
+  const canMove = (role==="master") || (me && t.ownerId===me.id);
   if(!canMove){ el.style.cursor="default"; return; }
   let sx,sy, ox,oy, dragging=false;
   el.addEventListener("pointerdown",(e)=>{
@@ -3168,6 +3261,13 @@ function eraseAt(p, size){
         return !(p.x>=d.x-size && p.x<=d.x+d.w+size && p.y>=d.y-size && p.y<=d.y+d.h+size);
       } else if(d.shape==="circle"){
         return Math.hypot(p.x-d.x,p.y-d.y) > d.r+size;
+      } else if(d.shape==="line"){
+        // расстояние от точки до отрезка
+        const A=p.x-d.x1, B=p.y-d.y1, C=d.x2-d.x1, D=d.y2-d.y1;
+        const dot=A*C+B*D, lenSq=C*C+D*D;
+        let t=lenSq!==0?dot/lenSq:-1;
+        t=Math.max(0,Math.min(1,t));
+        return Math.hypot(p.x-(d.x1+t*C), p.y-(d.y1+t*D)) > d.size/2 + size;
       } else {
         return true;
       }
@@ -3280,11 +3380,17 @@ let panning=false, spaceHeld=false, panSx=0, panSy=0, panSPX=0, panSPY=0;
 function startPan(e){ panning=true; panSx=e.clientX; panSy=e.clientY; panSPX=view.panX; panSPY=view.panY; boardScroll.setPointerCapture(e.pointerId); boardScroll.style.cursor="grabbing"; }
 function movePan(e){ view.panX = panSPX + (e.clientX-panSx); view.panY = panSPY + (e.clientY-panSy); applyTransform(); }
 function endPan(e){ panning=false; boardScroll.style.cursor = (currentTool==="select"?"default":"crosshair"); }
-document.addEventListener("keydown",(e)=>{ if(e.code==="Space"){ spaceHeld=true; boardScroll.style.cursor="grab"; }});
-document.addEventListener("keyup",(e)=>{ if(e.code==="Space"){ spaceHeld=false; boardScroll.style.cursor = (currentTool==="select"?"default":"crosshair"); }});
+function isTypingTarget(e){
+  const t = e.target;
+  return !!t && (t.tagName==="INPUT" || t.tagName==="TEXTAREA" || t.tagName==="SELECT" || t.isContentEditable);
+}
+document.addEventListener("keydown",(e)=>{ if(e.code==="Space" && !isTypingTarget(e)){ spaceHeld=true; boardScroll.style.cursor="grab"; }});
+document.addEventListener("keyup",(e)=>{ if(e.code==="Space" && !isTypingTarget(e)){ spaceHeld=false; boardScroll.style.cursor = (currentTool==="select"?"default":"crosshair"); }});
 
 boardScroll.addEventListener("wheel",(e)=>{
   e.preventDefault();
+  // Когда инструмент «Изображение» масштабирует картинку колесом — доску не зумим
+  if(currentTool==="image" && pendingImage && !panning && !spaceHeld) return;
   const rect = boardScroll.getBoundingClientRect();
   const mx = e.clientX-rect.left, my = e.clientY-rect.top;
   const factor = e.deltaY < 0 ? 1.1 : 0.9;
@@ -3320,7 +3426,8 @@ document.getElementById("bgUpload")?.addEventListener("change",(e)=>{
       state.board.h = Math.max(h, 800);
       resizeBoard(); drawBackground(); drawGrid(); drawDrawings(); drawFog(); renderTokens();
       saveState();
-      broadcastFullState();
+      // board-патч доходит до всех всегда; client-state мог быть отклонён «устаревшей версией»
+      applyPatch({board: state.board});
       showNotice("Карта загружена и разослана");
       // Показываем превью карты вместо кнопки
       showBgPreview(r.result);
@@ -3351,7 +3458,6 @@ function clearBg(){
   _lastBgSrc = null;
   drawBackground();
   applyPatch({board: state.board});
-  broadcastFullState();
   showNotice("Карта удалена");
   // Возвращаем кнопку
   const preview = document.getElementById("bgPreview");
@@ -3511,7 +3617,7 @@ function renderChat(){
   for(const m of state.chat){
     // фильтр приватных
     if(m.type==="pm"){
-      if(role!=="master" && m.fromId!==me.id) continue;
+      if(role!=="master" && !(me && m.fromId===me.id)) continue;
     }
     const div = document.createElement("div");
     div.className = "msg " + (m.type||"chat");
@@ -3629,14 +3735,16 @@ function masterPlay(id){
   state.music.playingId = id;
   state.music.playing = true;
   state.music.startedAt = Date.now();
-  applyPatch({music: state.music});
+  // Slim-патч: только реквизиты воспроизведения. Треки (мегабайты dataURL) не пересылаем —
+  // они уже есть у всех после загрузки, а музыка мержится, а не заменяется.
+  applyPatch({music: {playingId: id, playing: true, startedAt: state.music.startedAt, volume: state.music.volume}});
   broadcast({type:"music-cmd", cmd:{action:"play", id, volume: state.music.volume}});
   handleMusicCmd({action:"play", id, volume: state.music.volume});
   renderMusicList();
 }
 function masterStop(){
   state.music.playing = false;
-  applyPatch({music: state.music});
+  applyPatch({music: {playing: false}});
   broadcast({type:"music-cmd", cmd:{action:"stop"}});
   handleMusicCmd({action:"stop"});
   renderMusicList();
@@ -3647,8 +3755,9 @@ function handleMusicCmd(cmd){
   const a = ensureAudio();
   if(cmd.action==="play"){
     const t = state.music.tracks.find(x=>x.id===cmd.id);
-    if(!t){
-      // Трек ещё не пришёл — запомним и попробуем позже, когда придёт state с треками
+    if(!t || !t.data){
+      // Трек ещё не пришёл (или в локальном кэше остались только имена после нехватки
+      // места в localStorage) — запомним и попробуем, когда данные дойдут с сервера
       pendingMusicCmd = cmd;
       console.log("[music] трек ещё не пришёл, ждём...");
       return;
@@ -3705,8 +3814,9 @@ document.getElementById("musicUpload")?.addEventListener("change",(e)=>{
       done++;
       if(done===files.length){
         saveState();
-        // Отправляем полный state, чтобы гарантированно донести треки до всех
-        broadcastFullState();
+        // Отправляем music отдельным патчем: он доходит до всех всегда, в отличие от
+        // client-state (который сервер отклоняет, когда его версия убежала вперёд)
+        applyPatch({music: state.music});
         renderMusicList();
         showNotice("Трек загружен и разослан игрокам");
       }
@@ -3722,8 +3832,10 @@ document.getElementById("musicVol")?.addEventListener("input",(e)=>{
   saveState();
 });
 
-// Разблокировка звука по любому клику — пробуем запустить любую ждущую команду
-document.addEventListener("click", ()=>{
+// Разблокировка звука по ЛЮБОМУ жесту игрока (клик, тап, клавиша) — иначе браузер
+// не даёт стартовать аудио из сетевого сообщения, и музыка «молчит», пока игрок
+// сам не коснётся страницы (и выглядит так, будто она включилась «через минуты»)
+function unlockAudioByGesture(){
   if(pendingMusicCmd){
     const cmd = pendingMusicCmd;
     pendingMusicCmd = null;
@@ -3736,7 +3848,10 @@ document.addEventListener("click", ()=>{
       handleMusicCmd({action:"play", id: state.music.playingId, volume: state.music.volume});
     }
   }
-});
+}
+document.addEventListener("click", unlockAudioByGesture);
+document.addEventListener("pointerdown", unlockAudioByGesture);
+document.addEventListener("keydown", unlockAudioByGesture);
 
 // ---------- Hero Panel & Character Sheet ----------
 function updateHeroPanel(){
@@ -3970,7 +4085,9 @@ function renderPlayers(){
   }
 
   if(sorted.length===0){
-    el.innerHTML += '<div style="text-align:center;color:var(--muted);font-size:12px;padding:20px">Игроков пока нет</div>';
+    // insertAdjacentHTML, а не innerHTML += : последний пересобирает DOM и убивает
+    // обработчики кнопок «Убрать офлайн» / «Новая сессия» выше
+    el.insertAdjacentHTML("beforeend", '<div style="text-align:center;color:var(--muted);font-size:12px;padding:20px">Игроков пока нет</div>');
   }
 }
 
@@ -4280,6 +4397,7 @@ async function switchRole(){
   // Сбрасываем локальные переменные роли (личность и сейв в браузере НЕ трогаем)
   role = null;
   me = null;
+  stopHeartbeat();
   selectedFogPlayers.clear();
   bgImage = null;
   // Скрываем приложение и возвращаем меню
