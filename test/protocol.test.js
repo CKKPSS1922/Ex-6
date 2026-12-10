@@ -143,25 +143,20 @@ async function main(){
     !!(save2.state && save2.state.music && save2.state.music.tracks && save2.state.music.tracks.length === 1),
     "tracks=" + JSON.stringify(save2.state && save2.state.music && save2.state.music.tracks));
 
-  // ---------- T7: броски — видимость ----------
-  console.log("T7: броски (приватность мастера)");
-  M.send({ type:"chat", msg:{ id:"r_master", type:"roll", from:"Мастер", fromId:"master", ts:20,
+  // ---------- T7: броски — видимость (эфемерные roll-event) ----------
+  console.log("T7: броски (приватность мастера, без следа в состоянии)");
+  const chatLenBefore = (JSON.parse((await get("/api/save")).body || "{}").state || {chat:[]}).chat.length;
+  M.send({ type:"roll-event", msg:{ id:"r_master", type:"roll", from:"Мастер", fromId:"master", ts:20,
     rollDetails:{ expr:"1d20", total:20, detail:"d20[20]", dice:[{ sign:1, faces:20, rolls:[20] }] } } });
-  B.send({ type:"chat", msg:{ id:"r_player", type:"roll", from:"Борис", fromId:"b1", ts:21,
+  B.send({ type:"roll-event", msg:{ id:"r_player", type:"roll", from:"Борис", fromId:"b1", ts:21,
     rollDetails:{ expr:"2d6", total:7, detail:"2d6[3,4]", dice:[{ sign:1, faces:6, rolls:[3,4] }] } } });
   await sleep(400);
-  const cRolls = C.ofType("chat").map(x => x.msg.id);
+  const cRolls = C.ofType("roll-event").map(x => x.msg.id);
   check("игрок НЕ получил бросок мастера", !cRolls.includes("r_master"), "получено: " + cRolls.join(","));
   check("игрок получил бросок игрока", cRolls.includes("r_player"));
-  // история чата: свежеподключённый игрок не должен видеть броски мастера
-  const D = client();
-  await D.open();
-  await sleep(400);
-  const dState = (D.last("server-state") || { state:{} }).state || {};
-  const dIds = (dState.chat || []).map(x => x.id);
-  check("в истории бросок мастера скрыт от игроков", !dIds.includes("r_master"), "история: " + dIds.join(","));
-  check("в истории бросок игрока виден", dIds.includes("r_player"));
-  D.ws.close();
+  await sleep(1700);
+  const chatLenAfter = (JSON.parse((await get("/api/save")).body || "{}").state || {chat:[]}).chat.length;
+  check("броски не пишутся в состояние (" + chatLenBefore + " → " + chatLenAfter + ")", chatLenBefore === chatLenAfter);
 
   M.ws.close(); B.ws.close(); C.ws.close();
   server.kill();

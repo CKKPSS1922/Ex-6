@@ -530,6 +530,21 @@ wss.on("connection", async (ws)=>{
         }
         return;
 
+      case "roll-event": {
+        // Эфемерный бросок кубика: только ретрансляция, без записи в состояние.
+        // Броски мастера получает только мастер (и другие устройства отправителя).
+        if(!m.msg || !m.msg.rollDetails) return;
+        const restricted = (ws.role === "master" || m.msg.fromId === "master");
+        const rawMsg = raw.toString();
+        wss.clients.forEach(c=>{
+          if(c === ws || c.readyState !== 1) return;
+          if(!restricted || c.role === "master" || (c.playerId && c.playerId === m.msg.fromId)){
+            try{ c.send(rawMsg); }catch(e){}
+          }
+        });
+        return;
+      }
+
       case "presence":
         if(m.player && m.player.id){
           if(m.player.role === "master"){ ws.role = "master"; ws.playerId = m.player.id; }
