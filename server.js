@@ -22,6 +22,7 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const crypto = require("crypto");
 const express = require("express");
 const { WebSocketServer } = require("ws");
 
@@ -50,6 +51,47 @@ let ignoreClientStateUntil = 0;
 // без этого его client-state отклонялся бы, и «Новая сессия» не могла начаться.
 let resetOriginWs = null;
 
+// ---------- Учётные записи (пароли) ----------
+// Хранятся ОТДЕЛЬНО от gameState: не синхронизируются клиентам, не попадают в
+// /api/save и в облако. Первый пароль персонажа равен его имени (как договорились),
+// затем игрок меняет пароль сам. Пароли — только хеши (scrypt + соль).
+const DEFAULT_MASTER_PASSWORD = "Ничтожество";
+let accountsStore = {};      // charId → { salt, hash, updatedAt }
+let masterAuth = null;       // { salt, hash } | null (null = пароль по умолчанию)
+let authTokens = new Map();  // token → { authId, ts } (сессии, живут до перезапуска)
+
+function makeSalt(){ return crypto.randomBytes(16).toString("hex"); }
+function hashPassword(pw, salt){ return crypto.scryptSync(String(pw), salt, 32).toString("hex"); }
+function verifyPassword(pw, salt, hash){
+  try{
+    return crypto.timingSafeEqual(Buffer.from(hashPassword(pw, salt), "hex"), Buffer.from(hash, "hex"));
+  }catch(e){ return false; }
+}
+function checkMasterPassword(pw){
+  if(!masterAuth) return String(pw) === DEFAULT_MASTER_PASSWORD;
+  return verifyPassword(pw, masterAuth.salt, masterAuth.hash);
+}
+function characterName(charId){
+  const c = gameState && gameState.characters && gameState.characters[charId];
+  return (c && (c.name || (c.charSheet && c.charSheet.name))) || "";
+}
+function issueToken(authId){
+  const token = crypto.randomBytes(24).toString("hex");
+  authTokens.set(token, { authId, ts: Date.now() });
+  if(authTokens.size > 500){   // не даём карте раздуться
+    for(const k of authTokens.keys()){
+      if(authTokens.size <= 400) break;
+      authTokens.delete(k);
+    }
+  }
+  return token;
+}
+function authOk(ws, authId){
+  ws.authId = authId;
+  if(authId === "master"){ ws.role = "master"; ws.playerId = "master"; }
+  else { ws.playerId = authId; }
+}
+
 function loadSave(){
   try{
     if(!fs.existsSync(SAVE_FILE)){
@@ -61,6 +103,8 @@ function loadSave(){
     gameState = (data && data.state) ? data.state : null;
     stateVersion = parseInt(data && data.version) || 0;
     stateUpdatedAt = parseInt(data && data.updatedAt) || 0;
+    accountsStore = (data && data.accounts && typeof data.accounts === "object") ? data.accounts : {};
+    masterAuth = (data && data.masterAuth) || null;
     lastSavedAt = Date.now();
     if(gameState){
       log(`💾 Из файла: версия ${stateVersion}, ${(raw.length / 1048576).toFixed(2)} МБ, ` +
@@ -78,7 +122,10 @@ function loadSave(){
 function saveNow(force){
   if(!force && !pendingSave && stateUpdatedAt <= lastSavedAt) return;
   try{
-    const payload = JSON.stringify({ version: stateVersion, updatedAt: stateUpdatedAt, state: gameState });
+    const payload = JSON.stringify({
+      version: stateVersion, updatedAt: stateUpdatedAt, state: gameState,
+      accounts: accountsStore, masterAuth   // пароли живут рядом с состоянием, но не внутри него
+    });
     const tmp = SAVE_FILE + ".tmp";
     fs.writeFileSync(tmp, payload);
     fs.renameSync(tmp, SAVE_FILE);   // атомарная замена, чтобы не поймать обрезанный файл
@@ -459,8 +506,9 @@ setInterval(()=>{ saveNow(); scheduleCloudSave(); }, SAVE_EVERY_MS);
 
 wss.on("connection", async (ws)=>{
   ws.isAlive = true;
-  ws.role = null;       // "master" узнаём из presence — для фильтра приватных сообщений
+  ws.role = null;       // "master" — только после входа (auth login-master)
   ws.playerId = null;
+  ws.authId = null;     // id учётной записи, если вход выполнен
   ws.on("pong", heartbeat);
   try{ await bootPromise; }catch(e){}
 
@@ -473,10 +521,89 @@ wss.on("connection", async (ws)=>{
     try{ m = JSON.parse(raw.toString()); }catch(e){ return; }
     if(!m || !m.type) return;
 
+    // Запись в игру (чат, броски, состояние, карточки) — только после входа в
+    // учётную запись. Чтение состояния открыто: экран входа показывает список героев.
+    if(m.type !== "auth" && m.type !== "hello" && !ws.authId) return;
+
     switch(m.type){
       case "hello":
         sendState(ws);
         return;
+
+      // ---------- Учётные записи ----------
+      case "auth": {
+        const reply = (obj)=> send(ws, Object.assign({ type:"auth" }, obj));
+        const op = m.op;
+        if(op === "login-master"){
+          if(checkMasterPassword(m.password)){
+            authOk(ws, "master");
+            reply({ ok:true, master:true, token: issueToken("master") });
+          } else reply({ ok:false, error:"Неверный пароль мастера" });
+          return;
+        }
+        if(op === "register"){
+          const charId = String(m.charId || "").slice(0, 64);
+          const name = String(m.name || "").trim().slice(0, 60);
+          if(!charId || !name) return reply({ ok:false, error:"Нет имени героя" });
+          if(accountsStore[charId]) return reply({ ok:false, exists:true, error:"Для этого героя уже есть учётная запись — введите пароль" });
+          if(gameState && gameState.characters && gameState.characters[charId]) return reply({ ok:false, exists:true, error:"Герой уже существует — войдите по паролю" });
+          // Пароль при создании = имя персонажа (как договорились)
+          const salt = makeSalt();
+          accountsStore[charId] = { salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
+          saveNow(true);
+          authOk(ws, charId);
+          reply({ ok:true, charId, token: issueToken(charId) });
+          return;
+        }
+        if(op === "login"){
+          const charId = String(m.charId || "").slice(0, 64);
+          const acc = accountsStore[charId];
+          if(acc){
+            if(verifyPassword(m.password, acc.salt, acc.hash)){
+              authOk(ws, charId);
+              reply({ ok:true, charId, token: issueToken(charId) });
+            } else reply({ ok:false, error:"Неверный пароль" });
+            return;
+          }
+          // Миграция: учётки ещё нет — первый пароль равен имени персонажа
+          const name = characterName(charId);
+          if(name && String(m.password) === name){
+            const salt = makeSalt();
+            accountsStore[charId] = { salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
+            saveNow(true);
+            authOk(ws, charId);
+            reply({ ok:true, charId, token: issueToken(charId) });
+          } else reply({ ok:false, error:"Неверный пароль" });
+          return;
+        }
+        if(op === "resume"){
+          const rec = authTokens.get(String(m.token || ""));
+          if(rec){
+            rec.ts = Date.now();
+            authOk(ws, rec.authId);
+            reply({ ok:true, charId: rec.authId, token: m.token });
+          } else reply({ ok:false, expired:true, error:"Сессия истекла — войдите по паролю" });
+          return;
+        }
+        if(op === "set-password"){
+          if(!ws.authId) return reply({ ok:false, error:"Вы не вошли в учётную запись" });
+          const pw = String(m.password || "");
+          if(pw.length < 3) return reply({ ok:false, error:"Слишком короткий пароль (минимум 3 символа)" });
+          const salt = makeSalt();
+          if(ws.authId === "master"){
+            masterAuth = { salt, hash: hashPassword(pw, salt) };
+          } else {
+            if(!accountsStore[ws.authId]) return reply({ ok:false, error:"Учётная запись не найдена" });
+            accountsStore[ws.authId] = { salt, hash: hashPassword(pw, salt), updatedAt: Date.now() };
+          }
+          saveNow(true);
+          log(`🔑 Пароль изменён: ${ws.authId}`);
+          reply({ ok:true });
+          return;
+        }
+        reply({ ok:false, error:"Неизвестная операция" });
+        return;
+      }
 
       // Новый протокол: клиент предлагает своё состояние
       case "client-state": {
@@ -508,6 +635,8 @@ wss.on("connection", async (ws)=>{
 
       case "chat":
         if(m.msg){
+          // Нельзя писать от чужого имени
+          if(ws.authId !== "master" && m.msg.fromId && m.msg.fromId !== ws.authId) return;
           if(!gameState) gameState = {};
           if(!Array.isArray(gameState.chat)) gameState.chat = [];
           gameState.chat.push(m.msg);
@@ -534,6 +663,7 @@ wss.on("connection", async (ws)=>{
         // Эфемерный бросок кубика: только ретрансляция, без записи в состояние.
         // Броски мастера получает только мастер (и другие устройства отправителя).
         if(!m.msg || !m.msg.rollDetails) return;
+        if(ws.authId !== "master" && m.msg.fromId && m.msg.fromId !== ws.authId) return;
         const restricted = (ws.role === "master" || m.msg.fromId === "master");
         const rawMsg = raw.toString();
         wss.clients.forEach(c=>{
@@ -547,11 +677,17 @@ wss.on("connection", async (ws)=>{
 
       case "presence":
         if(m.player && m.player.id){
-          if(m.player.role === "master"){ ws.role = "master"; ws.playerId = m.player.id; }
-          else if(!ws.playerId){ ws.playerId = m.player.id; }
+          // Идентичность привязана к входу: чужую учётку не подставить
+          if(ws.authId && ws.authId !== "master" && ws.authId !== m.player.id) return;
+          const pid = ws.authId && ws.authId !== "master" ? ws.authId : m.player.id;
+          const isMaster = ws.authId === "master";
+          if(isMaster){ ws.role = "master"; ws.playerId = pid; }
+          else if(!ws.playerId){ ws.playerId = pid; }
           if(!gameState) gameState = {};
           if(!gameState.players) gameState.players = {};
-          gameState.players[m.player.id] = Object.assign(gameState.players[m.player.id] || {}, m.player);
+          gameState.players[pid] = Object.assign(gameState.players[pid] || {}, m.player, {
+            id: pid, role: isMaster ? "master" : "player"
+          });
           // ВАЖНО: presence — это лишь «пинг» жизни, он НЕ поднимает версию состояния.
           // Иначе версия сервера уползает вперёд (каждые 10с на клиента) и client-state
           // от мастера (загрузка музыки/карты) начинает отклоняться как «устаревший».
@@ -563,6 +699,8 @@ wss.on("connection", async (ws)=>{
       case "character":
         // Карточка персонажа: живёт в реестре и переживает перезагрузки
         if(m.character && m.character.id){
+          // Редактировать можно только своего героя (или мастер — любого)
+          if(ws.authId !== "master" && m.character.id !== ws.authId) return;
           if(!gameState) gameState = {};
           if(!gameState.characters) gameState.characters = {};
           const prev = gameState.characters[m.character.id] || {};
@@ -584,6 +722,8 @@ wss.on("connection", async (ws)=>{
         return;
 
       case "reset-state":
+        // Новую сессию начинает только мастер
+        if(ws.authId !== "master") return;
         // Мастер начал новую сессию — обнуляем и в памяти, и в файле, и в облаке
         gameState = null;
         stateVersion++;
