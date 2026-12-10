@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>🧊 3D-стол · Врата Судьбы</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0b0812; font-family:Georgia, "Times New Roman", serif; }
+  #scene { display:block; width:100vw; height:100vh; }
+  #hud {
+    position:fixed; top:0; left:0; right:0; display:flex; align-items:center; gap:16px;
+    padding:12px 18px; background:linear-gradient(180deg, rgba(11,8,18,.92), rgba(11,8,18,0));
+    color:#cbb98a; pointer-events:none; z-index:10;
+  }
+  #hud .brand { font-size:13px; letter-spacing:.32em; text-transform:uppercase; color:#e9c874; }
+  #hud .hint { font-size:11px; color:rgba(203,185,138,.65); letter-spacing:.08em; }
+  #hud .back {
+    margin-left:auto; pointer-events:auto; color:#cbb98a; text-decoration:none;
+    border:1px solid rgba(233,200,116,.35); border-radius:8px; padding:6px 12px; font-size:12px;
+    transition: all .25s;
+  }
+  #hud .back:hover { color:#f4e9d4; border-color:#e9c874; box-shadow:0 0 14px rgba(233,200,116,.25); }
+  #status {
+    position:fixed; left:18px; bottom:16px; z-index:10; font-size:11px; letter-spacing:.12em;
+    color:rgba(203,185,138,.8); background:rgba(17,11,27,.8); border:1px solid rgba(233,200,116,.2);
+    border-radius:8px; padding:7px 12px;
+  }
+  #err {
+    position:fixed; inset:0; display:none; align-items:center; justify-content:center;
+    color:#e0b0b0; background:#0b0812; font-size:14px; z-index:20; text-align:center; padding:24px;
+  }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="hud">
+  <div class="brand">🧊 3D-стол · Врата Судьбы</div>
+  <div class="hint">ЛКМ — вращать · колесо — зум · ПКМ — сдвиг</div>
+  <a class="back" href="./">← в игру</a>
+</div>
+<div id="status">🟡 подключение…</div>
+<div id="err"></div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "./vendor/OrbitControls.js";
+
+// Three.js r187 (вендored в /vendor). 1 единица мира = 10 пикселей карты.
+const UNIT = 10;
+
+const errBox = document.getElementById("err");
+function fatal(msg){ errBox.style.display = "flex"; errBox.textContent = msg; }
+window.addEventListener("error", (e)=>{ if(!window.__sceneReady) fatal("Не удалось запустить 3D: " + (e.message || e)); });
+
+// ---------- Сцена ----------
+const canvas = document.getElementById("scene");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0812);
+scene.fog = new THREE.Fog(0x0b0812, 120, 320);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.5, 600);
+camera.position.set(0, 55, 78);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.maxPolarAngle = Math.PI * 0.49;   // под стол не уходим
+controls.minDistance = 12;
+controls.maxDistance = 190;
+controls.target.set(0, 2, 0);
+
+// ---------- Свет: луна + тёплый факел над столом ----------
+scene.add(new THREE.AmbientLight(0x6a5d8a, 0.7));
+const moon = new THREE.DirectionalLight(0x9db4ff, 1.6);
+moon.position.set(60, 90, 40);
+moon.castShadow = true;
+moon.shadow.mapSize.set(2048, 2048);
+moon.shadow.camera.left = -90; moon.shadow.camera.right = 90;
+moon.shadow.camera.top = 90; moon.shadow.camera.bottom = -90;
+moon.shadow.camera.far = 260;
+scene.add(moon);
+const torch = new THREE.PointLight(0xffb26b, 2600, 0, 2);
+torch.position.set(0, 38, 0);
+scene.add(torch);
+
+// ---------- Стол ----------
+const slabMat = new THREE.MeshStandardMaterial({ color: 0x2a1c14, roughness: 0.85, metalness: 0.08 });
+const edgeMat = new THREE.MeshStandardMaterial({ color: 0x4a3826, roughness: 0.6, metalness: 0.25 });
+let table = null, mapMesh = null, mapTexture = null;
+
+function boardSize(st){
+  const b = (st && st.board) || {};
+  return { w: b.w || 800, h: b.h || 600, grid: b.gridSize || 50, bg: b.bg || null };
+}
+
+function rebuildTable(st){
+  if(table){ scene.remove(table); }
+  table = new THREE.Group();
+  const { w, h } = boardSize(st);
+  const W = w / UNIT, H = h / UNIT;
+
+  const slab = new THREE.Mesh(new THREE.BoxGeometry(W + 3, 2.2, H + 3), slabMat);
+  slab.position.y = -1.15;
+  slab.receiveShadow = true;
+  table.add(slab);
+
+  // тонкая золотая кромка по периметру
+  const mk = (sw, sh, x, z)=>{
+    const m = new THREE.Mesh(new THREE.BoxGeometry(sw, 0.35, sh), edgeMat);
+    m.position.set(x, 0.02, z); m.castShadow = true; m.receiveShadow = true;
+    table.add(m);
+  };
+  mk(W + 3, 1, 0, -(H / 2 + 1.25));
+  mk(W + 3, 1, 0, (H / 2 + 1.25));
+  mk(1, H + 3, -(W / 2 + 1.25), 0);
+  mk(1, H + 3, (W / 2 + 1.25), 0);
+
+  if(mapMesh){ table.remove(mapMesh); }
+  const geo = new THREE.PlaneGeometry(W, H);
+  const mat = mapTexture
+    ? new THREE.MeshStandardMaterial({ map: mapTexture, roughness: 0.92, metalness: 0.02 })
+    : new THREE.MeshStandardMaterial({ color: 0x241a2e, roughness: 0.92 });
+  mapMesh = new THREE.Mesh(geo, mat);
+  mapMesh.rotation.x = -Math.PI / 2;
+  mapMesh.position.y = 0.12;
+  mapMesh.receiveShadow = true;
+  table.add(mapMesh);
+
+  scene.add(table);
+  controls.target.set(0, 2, 0);
+}
+
+// ---------- Текстура карты (фон + сетка + рисунки) ----------
+function mapSignature(st){
+  const b = (st && st.board) || {};
+  const dr = (st && st.drawings) || [];
+  return [b.w, b.h, b.gridSize, (b.bg || "").length, dr.length,
+    dr.map(d => d.type + (d.color || "") + (d.shape || "")).join("|")].join("~");
+}
+let lastMapSig = "";
+
+function buildMapTexture(st){
+  const { w, h, grid, bg } = boardSize(st);
+  const maxSide = 2048;
+  const k = Math.min(1, maxSide / Math.max(w, h));
+  const cv = document.createElement("canvas");
+  cv.width = Math.round(w * k); cv.height = Math.round(h * k);
+  const ctx = cv.getContext("2d");
+  const s = k;
+
+  const paint = (bgImg)=>{
+    ctx.fillStyle = "#241a2e";
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    if(bgImg){ try{ ctx.drawImage(bgImg, 0, 0, cv.width, cv.height); }catch(e){} }
+
+    // рисунки мастера (та же геометрия, что и на боевой карте)
+    const dr = (st && st.drawings) || [];
+    for(const d of dr){
+      if(d.type === "stroke"){
+        ctx.strokeStyle = d.color; ctx.lineWidth = Math.max(1, d.size * s);
+        ctx.lineCap = "round"; ctx.lineJoin = "round";
+        ctx.beginPath();
+        (d.points || []).forEach((p, i)=>{ if(i === 0) ctx.moveTo(p.x * s, p.y * s); else ctx.lineTo(p.x * s, p.y * s); });
+        ctx.stroke();
+      } else if(d.type === "shape"){
+        ctx.strokeStyle = d.color; ctx.fillStyle = d.color + "55"; ctx.lineWidth = Math.max(1, d.size * s);
+        if(d.shape === "rect"){
+          ctx.fillRect(d.x * s, d.y * s, d.w * s, d.h * s);
+          ctx.strokeRect(d.x * s, d.y * s, d.w * s, d.h * s);
+        } else if(d.shape === "circle"){
+          ctx.beginPath(); ctx.arc(d.x * s, d.y * s, d.r * s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        } else if(d.shape === "line"){
+          ctx.beginPath(); ctx.moveTo(d.x1 * s, d.y1 * s); ctx.lineTo(d.x2 * s, d.y2 * s); ctx.stroke();
+        }
+      } else if(d.type === "image" && d.src){
+        const img = new Image();
+        img.onload = ()=>{ try{ ctx.drawImage(img, d.x * s, d.y * s, d.w * s, d.h * s); }catch(e){} refreshTexture(); };
+        img.src = d.src;
+      }
+    }
+
+    // сетка
+    if(grid > 0){
+      ctx.strokeStyle = "rgba(233,200,116,0.14)";
+      ctx.lineWidth = Math.max(1, 1.4 * s);
+      for(let x = 0; x <= w; x += grid){
+        ctx.beginPath(); ctx.moveTo(x * s, 0); ctx.lineTo(x * s, cv.height); ctx.stroke();
+      }
+      for(let y = 0; y <= h; y += grid){
+        ctx.beginPath(); ctx.moveTo(0, y * s); ctx.lineTo(cv.width, y * s); ctx.stroke();
+      }
+    }
+
+    // тёплое виньетирование по краям стола
+    const g = ctx.createRadialGradient(cv.width / 2, cv.height / 2, Math.min(cv.width, cv.height) * 0.32,
+                                       cv.width / 2, cv.height / 2, Math.max(cv.width, cv.height) * 0.72);
+    g.addColorStop(0, "rgba(0,0,0,0)");
+    g.addColorStop(1, "rgba(8,4,16,0.55)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, cv.width, cv.height);
+  };
+
+  if(bg){
+    const img = new Image();
+    img.onload = ()=>{ paint(img); refreshTexture(); };
+    img.onerror = ()=>{ paint(null); refreshTexture(); };
+    img.src = bg;
+    paint(null);   // пока фон грузится — базовый слой
+  } else {
+    paint(null);
+  }
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return tex;
+}
+
+function refreshTexture(){
+  if(mapTexture){ mapTexture.needsUpdate = true; }
+}
+
+// ---------- Миниатюры токенов ----------
+const tokenGroup = new THREE.Group();
+scene.add(tokenGroup);
+const tokenMeshes = new Map();   // id -> { group, card, target }
+
+function roundRect(ctx, x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function tokenTexture(t){
+  const cv = document.createElement("canvas");
+  cv.width = 256; cv.height = 320;
+  const ctx = cv.getContext("2d");
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const paint = (avatarImg)=>{
+    ctx.clearRect(0, 0, 256, 320);
+    // карточка
+    roundRect(ctx, 10, 8, 236, 304, 26);
+    ctx.fillStyle = t.color || "#7b9fe0";
+    ctx.fill();
+    // тёмный низ с именем
+    roundRect(ctx, 10, 232, 236, 80, 22);
+    ctx.fillStyle = "rgba(12,7,20,0.88)";
+    ctx.fill();
+    ctx.fillStyle = "#f4e9d4";
+    ctx.font = "bold 32px Georgia, serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(t.name || "—", 128, 272, 212);
+    // аватар
+    if(avatarImg){
+      ctx.save();
+      roundRect(ctx, 10, 8, 236, 224, 26);
+      ctx.clip();
+      const side = Math.max(236, 224);
+      ctx.drawImage(avatarImg, 10 + (236 - side) / 2, 8 + (224 - side * avatarImg.height / avatarImg.width) / 2,
+        side, side * avatarImg.height / avatarImg.width);
+      ctx.restore();
+    }
+  };
+
+  paint(null);
+  if(t.avatar){
+    const img = new Image();
+    img.onload = ()=>{ paint(img); tex.needsUpdate = true; };
+    img.src = t.avatar;
+  }
+  return tex;
+}
+
+function worldPos(t, st){
+  const { w, h } = boardSize(st);
+  return { x: ((t.x || 0) - w / 2) / UNIT, z: ((t.y || 0) - h / 2) / UNIT };
+}
+
+function upsertToken(t, st){
+  let rec = tokenMeshes.get(t.id);
+  const { x, z } = worldPos(t, st);
+  if(!rec){
+    const group = new THREE.Group();
+    const baseR = Math.max(0.9, (t.size || 50) / 20);
+    const base = new THREE.Mesh(
+      new THREE.CylinderGeometry(baseR, baseR * 1.18, 1.1, 26),
+      new THREE.MeshStandardMaterial({ color: 0x241a2e, roughness: 0.45, metalness: 0.55 })
+    );
+    base.position.y = 0.55;
+    base.castShadow = true; base.receiveShadow = true;
+    group.add(base);
+
+    const tex = tokenTexture(t);
+    const card = new THREE.Mesh(
+      new THREE.PlaneGeometry(baseR * 2.5, baseR * 2.5 * 1.25),
+      new THREE.MeshStandardMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, roughness: 0.75 })
+    );
+    card.position.y = 1.1 + baseR * 1.55;
+    card.castShadow = true;
+    group.add(card);
+
+    group.position.set(x, 0, z);
+    tokenGroup.add(group);
+    rec = { group, card, target: { x, z }, tex };
+    tokenMeshes.set(t.id, rec);
+  } else {
+    rec.target.x = x; rec.target.z = z;
+    // имя/цвет могли смениться — обновляем текстуру
+    if(rec.name !== t.name || rec.color !== t.color){
+      rec.name = t.name; rec.color = t.color;
+      rec.card.material.map = tokenTexture(t);
+      rec.card.material.needsUpdate = true;
+    }
+  }
+  rec.name = t.name; rec.color = t.color;
+}
+
+function removeMissingTokens(st){
+  const alive = new Set(Object.keys((st && st.tokens) || {}));
+  for(const [id, rec] of tokenMeshes){
+    if(!alive.has(id)){
+      tokenGroup.remove(rec.group);
+      tokenMeshes.delete(id);
+    }
+  }
+}
+
+// ---------- Синхронизация с игрой ----------
+let state = null;
+let ws = null;
+
+function applyState(st){
+  state = st || {};
+  const sig = mapSignature(state);
+  if(sig !== lastMapSig){
+    lastMapSig = sig;
+    mapTexture = buildMapTexture(state);
+    rebuildTable(state);
+    if(mapMesh){ mapMesh.material.map = mapTexture; mapMesh.material.needsUpdate = true; }
+  } else if(!table){
+    rebuildTable(state);
+  }
+  for(const t of Object.values(state.tokens || {})){ upsertToken(t, state); }
+  removeMissingTokens(state);
+}
+
+function applyPatch(p){
+  if(!state) state = {};
+  if(p.tokens) state.tokens = p.tokens;
+  if(p.drawings) state.drawings = p.drawings;
+  if(p.board) state.board = Object.assign({}, state.board, p.board);
+  applyState(state);
+}
+
+function moveToken(id, x, y){
+  const rec = tokenMeshes.get(id);
+  if(rec && state){
+    const { x: wx, z: wz } = worldPos({ x, y }, state);
+    rec.target.x = wx; rec.target.z = wz;
+  }
+}
+
+function connect(){
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  try{ ws = new WebSocket(`${proto}//${location.host}/ws`); }catch(e){ status("🔴 не удалось подключиться"); return; }
+  ws.onopen = ()=>{
+    status("🟢 онлайн — сцена синхронизирована с игрой");
+    try{ ws.send(JSON.stringify({ type: "hello" })); }catch(e){}
+  };
+  ws.onmessage = (e)=>{
+    let m; try{ m = JSON.parse(e.data); }catch(err){ return; }
+    if(m.type === "server-state" && m.state) applyState(m.state);
+    else if(m.type === "state-patch" && m.patch) applyPatch(m.patch);
+    else if(m.type === "token-move") moveToken(m.id, m.x, m.y);
+    else if(m.type === "state-reset") applyState({});
+  };
+  ws.onclose = ()=>{ status("🔴 офлайн — переподключение…"); setTimeout(connect, 2500); };
+  ws.onerror = ()=>{ try{ ws.close(); }catch(e){} };
+}
+
+function status(text){
+  const el = document.getElementById("status");
+  if(el) el.textContent = text;
+}
+
+// ---------- Анимация ----------
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  controls.update();
+
+  // плавное движение миниатюр к цели
+  for(const rec of tokenMeshes.values()){
+    rec.group.position.x += (rec.target.x - rec.group.position.x) * Math.min(1, dt * 7);
+    rec.group.position.z += (rec.target.z - rec.group.position.z) * Math.min(1, dt * 7);
+    // карточка смотрит на камеру (только вокруг Y)
+    const cam = camera.position;
+    rec.card.lookAt(cam.x, rec.card.getWorldPosition(new THREE.Vector3()).y, cam.z);
+  }
+
+  // живой свет факела
+  torch.intensity = 2600 + Math.sin(performance.now() * 0.004) * 180 + (Math.random() - 0.5) * 90;
+
+  renderer.render(scene, camera);
+}
+
+window.addEventListener("resize", ()=>{
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+window.__sceneReady = true;
+connect();
+animate();
+</script>
+</body>
+</html>
