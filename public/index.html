@@ -870,6 +870,14 @@
         <input type="range" id="musicVol" min="0" max="100" value="60" />
       </div>
 
+      <div class="panel-title">🔑 Учётные записи героев</div>
+      <div style="display:flex;gap:6px">
+        <input type="text" id="newHeroName" placeholder="Имя героя" maxlength="24" style="flex:1" />
+        <button class="chipbtn" onclick="createHeroAccountUI()">+ Создать</button>
+      </div>
+      <div class="mini-hint">Первый пароль героя равен его имени. После входа друг меняет пароль сам; если забудет — сбросьте тут.</div>
+      <div id="accountList" style="margin-top:8px;display:flex;flex-direction:column;gap:4px"></div>
+
       <div class="panel-title">💾 Сохранения</div>
       <div class="mini-hint" id="saveInfo">Игра сохраняется на сервере автоматически.</div>
       <button class="btn-block" onclick="downloadSave()">⬇ Скачать сейв файлом</button>
@@ -1771,6 +1779,56 @@ function submitNewPassword(){
     if(!r || !r.ok){ document.getElementById("passErr").textContent = (r && r.error) || "Не удалось сменить пароль"; return; }
     closeModal("passwordModal");
     showNotice("Пароль изменён — не забудьте его 👍");
+  });
+}
+
+// ---------- Учётные записи героев (мастер) ----------
+function renderAccounts(){
+  const box = document.getElementById("accountList");
+  if(!box) return;
+  const chars = Object.values(state.characters || {})
+    .filter(c=> c && c.id && (c.name || (c.charSheet && c.charSheet.name)))
+    .sort((a,b)=> String(a.name || "").localeCompare(String(b.name || "")));
+  box.innerHTML = "";
+  if(!chars.length){
+    box.innerHTML = '<div class="mini-hint">Пока нет героев — создайте или игроки создадут сами</div>';
+    return;
+  }
+  chars.forEach(c=>{
+    const nm = c.name || (c.charSheet && c.charSheet.name) || "герой";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)";
+    const span = document.createElement("span");
+    span.style.cssText = "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    span.textContent = nm;
+    const btn = document.createElement("button");
+    btn.className = "chipbtn";
+    btn.textContent = "сброс пароля";
+    btn.title = "Пароль снова станет равен имени героя";
+    btn.onclick = ()=> resetHeroPassword(c.id, nm);
+    row.appendChild(span);
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+function createHeroAccountUI(){
+  const inp = document.getElementById("newHeroName");
+  const name = (inp.value || "").trim();
+  if(!name){ showNotice("Введите имя героя"); return; }
+  authRequest({ op:"account-create", name }, (r)=>{
+    if(r && r.ok){
+      inp.value = "";
+      showNotice(`Герой «${name}» создан — его первый пароль равен имени`);
+      renderAccounts();
+    } else showNotice((r && r.error) || "Не удалось создать учётную запись");
+  });
+}
+
+function resetHeroPassword(charId, name){
+  authRequest({ op:"account-reset", charId }, (r)=>{
+    if(r && r.ok) showNotice(`Пароль героя «${name}» снова равен его имени`);
+    else showNotice((r && r.error) || "Не удалось сбросить пароль");
   });
 }
 
@@ -4297,6 +4355,7 @@ document.addEventListener("DOMContentLoaded", ()=>{
 
 // ---------- Players list ----------
 function renderPlayers(){
+  renderAccounts();
   const el = document.getElementById("playersList"); if(!el) return;
   el.innerHTML="";
 

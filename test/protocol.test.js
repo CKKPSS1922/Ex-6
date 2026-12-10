@@ -9,7 +9,8 @@
  *  - presence-heartbeats НЕ двигают версию состояния (иначе client-state у мастера отклоняется);
  *  - музыка доезжает через state-patch независимо от версий;
  *  - slim-патч музыки (play/stop) не стирает треки;
- *  - учётные записи: первый пароль = имя героя, смена пароля, защита от чужих id и карточек.
+ *  - учётные записи: первый пароль = имя героя, смена пароля, защита от чужих id и карточек;
+ *  - мастер создаёт учётки и сбрасывает пароли; герои из seed-файла при старте.
  */
 const { spawn } = require("child_process");
 const path = require("path");
@@ -22,6 +23,7 @@ const PORT = 3911;
 const BASE = `http://127.0.0.1:${PORT}`;
 const URL = `ws://127.0.0.1:${PORT}/ws`;
 const SAVE = path.join(os.tmpdir(), "vrata-test-save-" + process.pid + ".json");
+const SEED = path.join(os.tmpdir(), "vrata-test-seed-" + process.pid + ".json");
 
 let passes = 0, failures = 0;
 function check(name, cond, extra){
@@ -56,10 +58,11 @@ function client(){
 
 async function main(){
   try{ fs.unlinkSync(SAVE); }catch(e){}
+  fs.writeFileSync(SEED, JSON.stringify([{ name:"Тестум" }]));
 
   const server = spawn(process.execPath, ["server.js"], {
     cwd: path.join(__dirname, ".."),
-    env: Object.assign({}, process.env, { PORT: String(PORT), SAVE_FILE: SAVE }),
+    env: Object.assign({}, process.env, { PORT: String(PORT), SAVE_FILE: SAVE, SEED_ACCOUNTS_FILE: SEED }),
     stdio: "ignore"
   });
 
@@ -80,6 +83,9 @@ async function main(){
   check("мастер вошёл по паролю", (M.last("auth") || {}).ok === true);
   check("игроки зарегистрированы (первый пароль = имя героя)",
     (B.last("auth") || {}).ok === true && (C.last("auth") || {}).ok === true);
+  const seedSave = JSON.parse((await get("/api/save")).body || "{}");
+  check("герой из seed-файла создан при старте (пароль = имя)",
+    !!Object.values((seedSave.state || {}).characters || {}).find(c => c && c.name === "Тестум"));
   M.send({ type:"presence", player:{ id:"master", name:"Мастер", role:"master", online:Date.now() } });
   B.send({ type:"presence", player:{ id:"b1", name:"Борис", role:"player", online:Date.now() } });
   C.send({ type:"presence", player:{ id:"c1", name:"Вита", role:"player", online:Date.now() } });
@@ -208,7 +214,34 @@ async function main(){
   await sleep(250);
   check("мастер входит по паролю (можно сменить в игре)", (D4.last("auth") || {}).ok === true);
 
-  D.ws.close(); D2.ws.close(); D3.ws.close(); D4.ws.close();
+  // ---------- T9: мастер заводит учётки и сбрасывает пароли ----------
+  console.log("T9: управление учётными записями (мастер)");
+  M.send({ type:"auth", op:"account-create", name:"Новик" });
+  await sleep(250);
+  const created = M.last("auth") || {};
+  check("мастер создал учётную запись героя", created.ok === true);
+  const D5 = client(); await D5.open();
+  D5.send({ type:"auth", op:"login", charId: created.charId || "", password:"Новик" });
+  await sleep(250);
+  check("новый герой входит паролем = имени", (D5.last("auth") || {}).ok === true);
+  D2.send({ type:"auth", op:"account-create", name:"Грабитель2" });
+  await sleep(250);
+  check("игрок не может создавать учётки", (D2.last("auth") || {}).ok === false);
+  B.send({ type:"auth", op:"set-password", password:"Секрет228" });
+  await sleep(250);
+  check("игрок сменил пароль", (B.last("auth") || {}).ok === true);
+  M.send({ type:"auth", op:"account-reset", charId:"b1" });
+  await sleep(250);
+  check("мастер сбросил пароль к имени героя", (M.last("auth") || {}).ok === true);
+  const D6 = client(); await D6.open();
+  D6.send({ type:"auth", op:"login", charId:"b1", password:"Борис" });
+  await sleep(250);
+  check("после сброса пароль снова = имя героя", (D6.last("auth") || {}).ok === true);
+  D2.send({ type:"auth", op:"account-reset", charId:"b1" });
+  await sleep(250);
+  check("игрок не может сбрасывать пароли", (D2.last("auth") || {}).ok === false);
+
+  D.ws.close(); D2.ws.close(); D3.ws.close(); D4.ws.close(); D5.ws.close(); D6.ws.close();
   M.ws.close(); B.ws.close(); C.ws.close();
   server.kill();
 

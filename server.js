@@ -92,6 +92,54 @@ function authOk(ws, authId){
   else { ws.playerId = authId; }
 }
 
+// ---------- Предзапись героев (seed-accounts.json) ----------
+// Файл в корне репо со списком имён: каждый герой получает учётную запись
+// с паролем = имени и появляется в списке входа. Применяется при старте
+// идемпотентно: уже существующие герои не дублируются.
+const SEED_FILE = process.env.SEED_ACCOUNTS_FILE || path.join(__dirname, "seed-accounts.json");
+const HERO_COLORS = ["#7b9fe0", "#f0a86a", "#9d7bd8", "#67c9a3", "#e07a7a", "#d8c25e"];
+function heroCode(){
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let s = "";
+  for(let i = 0; i < 6; i++) s += abc[crypto.randomInt(abc.length)];
+  return s;
+}
+/** Создать героя + учётную запись (пароль = имя героя). charId или null, если герой уже есть. */
+function createHeroAccount(name, color){
+  name = String(name || "").trim().slice(0, 60);
+  if(!name) return null;
+  if(!gameState) gameState = {};
+  if(!gameState.characters) gameState.characters = {};
+  const exists = Object.values(gameState.characters).some(c => c && (c.name === name || (c.charSheet && c.charSheet.name === name)));
+  if(exists) return null;
+  const id = "h_" + Date.now().toString(36) + crypto.randomBytes(3).toString("hex");
+  const salt = makeSalt();
+  accountsStore[id] = { name, salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
+  gameState.characters[id] = {
+    id, code: heroCode(), name,
+    color: color || HERO_COLORS[Object.keys(gameState.characters).length % HERO_COLORS.length],
+    owner: name, seenAt: Date.now()
+  };
+  return id;
+}
+function seedAccounts(){
+  try{
+    if(!fs.existsSync(SEED_FILE)) return;
+    const list = JSON.parse(fs.readFileSync(SEED_FILE, "utf8"));
+    if(!Array.isArray(list)) return;
+    let added = 0;
+    for(const item of list){
+      const name = typeof item === "string" ? item : (item && item.name);
+      if(createHeroAccount(name)) added++;
+    }
+    if(added){
+      saveNow(true);
+      markDirty(["characters"]);
+      log(`🌱 Из ${path.basename(SEED_FILE)} создано героев: ${added}`);
+    }
+  }catch(e){ log("⚠ Не удалось прочитать seed-accounts.json:", e.message); }
+}
+
 function loadSave(){
   try{
     if(!fs.existsSync(SAVE_FILE)){
@@ -549,7 +597,7 @@ wss.on("connection", async (ws)=>{
           if(gameState && gameState.characters && gameState.characters[charId]) return reply({ ok:false, exists:true, error:"Герой уже существует — войдите по паролю" });
           // Пароль при создании = имя персонажа (как договорились)
           const salt = makeSalt();
-          accountsStore[charId] = { salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
+          accountsStore[charId] = { name, salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
           saveNow(true);
           authOk(ws, charId);
           reply({ ok:true, charId, token: issueToken(charId) });
@@ -569,7 +617,7 @@ wss.on("connection", async (ws)=>{
           const name = characterName(charId);
           if(name && String(m.password) === name){
             const salt = makeSalt();
-            accountsStore[charId] = { salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
+            accountsStore[charId] = { name, salt, hash: hashPassword(name, salt), updatedAt: Date.now() };
             saveNow(true);
             authOk(ws, charId);
             reply({ ok:true, charId, token: issueToken(charId) });
@@ -593,12 +641,38 @@ wss.on("connection", async (ws)=>{
           if(ws.authId === "master"){
             masterAuth = { salt, hash: hashPassword(pw, salt) };
           } else {
-            if(!accountsStore[ws.authId]) return reply({ ok:false, error:"Учётная запись не найдена" });
-            accountsStore[ws.authId] = { salt, hash: hashPassword(pw, salt), updatedAt: Date.now() };
+            const prevAcc = accountsStore[ws.authId];
+            if(!prevAcc) return reply({ ok:false, error:"Учётная запись не найдена" });
+            accountsStore[ws.authId] = Object.assign({}, prevAcc, { salt, hash: hashPassword(pw, salt), updatedAt: Date.now() });
           }
           saveNow(true);
           log(`🔑 Пароль изменён: ${ws.authId}`);
           reply({ ok:true });
+          return;
+        }
+        if(op === "account-create"){
+          // Мастер заводит героя заранее: пароль = имя героя
+          if(ws.authId !== "master") return reply({ ok:false, error:"Только мастер может создавать учётные записи" });
+          const id = createHeroAccount(m.name);
+          if(!id) return reply({ ok:false, error:"Герой с таким именем уже есть (или имя пустое)" });
+          saveNow(true);
+          markDirty(["characters"]);
+          log(`🔑 Мастер создал героя «${String(m.name).trim()}» (пароль = имя героя)`);
+          reply({ ok:true, charId:id, name:String(m.name).trim() });
+          return;
+        }
+        if(op === "account-reset"){
+          // Мастер сбрасывает забытый пароль обратно на имя героя
+          if(ws.authId !== "master") return reply({ ok:false, error:"Только мастер может сбрасывать пароли" });
+          const charId = String(m.charId || "").slice(0, 64);
+          const acc = accountsStore[charId];
+          const name = (acc && acc.name) || characterName(charId);
+          if(!name) return reply({ ok:false, error:"Герой не найден" });
+          const salt = makeSalt();
+          accountsStore[charId] = Object.assign({}, acc || {}, { name, salt, hash: hashPassword(name, salt), updatedAt: Date.now() });
+          saveNow(true);
+          log(`🔑 Мастер сбросил пароль героя «${name}» (= имени героя)`);
+          reply({ ok:true, charId, name });
           return;
         }
         reply({ ok:false, error:"Неизвестная операция" });
@@ -762,6 +836,7 @@ const bootPromise = (async ()=>{
   loadSave();
   initFirebase();
   if(fbReady) await loadFromCloud();
+  seedAccounts();   // герои из seed-accounts.json (идемпотентно)
   return true;
 })();
 
