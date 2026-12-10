@@ -127,7 +127,9 @@
   .tabs button.active{color:var(--gold2);border-bottom-color:var(--gold)}
   .tab-content{flex:1;overflow-y:auto;display:none;padding:12px}
   .tab-content.active{display:flex;flex-direction:column}
-  #chatMessages{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
+  /* min-height:0 — без этого flex-элемент не сжимается, внутренний скроллер
+     чата умирает и ленту «не листает» */
+  #chatMessages{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
   .msg{padding:8px 10px;border-radius:8px;background:#100819;border:1px solid var(--line);font-size:13px;line-height:1.4;animation:fadein .25s}
   @keyframes fadein{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
   .msg .from{font-size:11px;color:var(--gold2);font-weight:600;letter-spacing:.05em}
@@ -136,7 +138,7 @@
   .msg.pm{background:#2a1a10;border-color:#8a5a1a}
   .msg.pm .from::after{content:" ⇢ приватно";color:#c9a24a;font-weight:400}
   .msg.system{background:transparent;border:none;color:var(--muted);text-align:center;font-style:italic;font-size:11px}
-  #chatInputWrap{display:flex;gap:6px;flex-direction:column}
+  #chatInputWrap{display:flex;gap:6px;flex-direction:column;flex-shrink:0}
   #chatInputWrap .hints{font-size:10px;color:var(--muted);line-height:1.4}
   #chatInputRow{display:flex;gap:6px}
   #chatInput{flex:1;padding:8px 10px;background:#0d0716;border:1px solid var(--line);color:var(--text);border-radius:6px;font-size:13px;outline:none}
@@ -1264,6 +1266,19 @@ function handleMessage(m){
         playDiceAnimation(m.msg.rollDetails, m.msg.from);
       }
       break;
+    case "roll-event": {
+      // Эфемерный бросок: только всплывающая анимация, в чат и состояние не пишется
+      const rm = m.msg;
+      if(!rm || !rm.rollDetails) break;
+      if(rm.id){
+        if(_seenChatIds.has(rm.id)) break;
+        _seenChatIds.add(rm.id);
+        if(_seenChatIds.size > 400) _seenChatIds = new Set(Array.from(_seenChatIds).slice(-200));
+      }
+      if(rm.fromId === "master" && role !== "master") break; // броски мастера — только мастеру
+      playDiceAnimation(rm.rollDetails, rm.from);
+      break;
+    }
     case "music-cmd":
       handleMusicCmd(m.cmd);
       break;
@@ -2077,13 +2092,7 @@ function pushRoll(label, bonus){
   if(!me){ showNotice("Броски доступны после входа в игру"); return; }
   const expr = `1d20${bonus>=0?"+":"-"}${Math.abs(bonus)}`;
   const res = rollDice(expr);
-  const nat = (res.dice[0] && res.dice[0].rolls[0]) || 0;
-  const msg = {
-    id: "m_"+Date.now()+"_"+Math.random().toString(36).slice(2,6),
-    type: "roll", from: me.name, fromId: me.id, ts: Date.now(), color: me.color,
-    rollDetails: { expr: `${label} · ${expr}`, total: res.total, detail: `d20[${nat}] ${fmtMod(bonus)}`, dice: res.dice }
-  };
-  postChatMessage(msg);
+  sendRollEvent(Object.assign({}, res, { expr: `${label} · ${expr}` }));
 }
 
 // --- Панель кубиков ---
@@ -2092,13 +2101,7 @@ function rollSelectedDice(sides){
   const n = Math.max(1, Math.min(20, elVal("diceCount", 1)));
   const mod = elVal("diceMod", 0);
   const expr = n + "d" + sides + (mod ? (mod > 0 ? "+" + mod : String(mod)) : "");
-  const res = rollDice(expr);
-  const msg = {
-    id: "m_"+Date.now()+"_"+Math.random().toString(36).slice(2,6),
-    type: "roll", from: me.name, fromId: me.id, ts: Date.now(), color: me.color,
-    rollDetails: res
-  };
-  postChatMessage(msg);
+  sendRollEvent(rollDice(expr));
 }
 
 // --- Анимация броска ---
@@ -2140,7 +2143,7 @@ function playDiceAnimation(details, whoName){
     ov.classList.remove("show","spin");
     clearInterval(playDiceAnimation._sc);
     valEl.textContent = String(total);
-  }, 2300);
+  }, 3000);   // «повисеть ~3 секунды и исчезнуть»
 }
 
 // Панель кубиков: клик по кубику = бросок
@@ -3742,53 +3745,65 @@ function renderNpcList(){
 // ---------- Чат ----------
 function renderChat(){
   const box = document.getElementById("chatMessages"); if(!box) return;
+  // Прокручиваем вниз ТОЛЬКО если читатель и так был внизу — иначе лента
+  // постоянно дёргается и читать историю невозможно
+  const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 60;
   box.innerHTML="";
   for(const m of state.chat){
+    // броски в чате не показываем: они всплывают анимацией ~3 секунды и исчезают
+    if(m.type==="roll") continue;
     // фильтр приватных
     if(m.type==="pm"){
       if(role!=="master" && !(me && m.fromId===me.id)) continue;
     }
-    // броски мастера видит только мастер
-    if(m.type==="roll" && m.fromId==="master" && role!=="master") continue;
     const div = document.createElement("div");
     div.className = "msg " + (m.type||"chat");
     if(m.type==="system"){
       div.innerHTML = escapeHtml(m.text);
-    } else if(m.type==="roll"){
-      const privTag = (role==="master" && m.fromId==="master")
-        ? ' <span style="font-size:10px;color:#c9a24a;font-weight:400">· только вы</span>' : '';
-      div.innerHTML = `<div class="from">${escapeHtml(m.from)}${privTag}</div>
-        <div>бросает <b>${escapeHtml(m.rollDetails.expr)}</b></div>
-        <div class="result">${m.rollDetails.total} <span style="font-size:11px;color:var(--muted)">= ${escapeHtml(m.rollDetails.detail)}</span></div>`;
     } else {
       div.innerHTML = `<div class="from" style="color:${m.color||'var(--gold2)'}">${escapeHtml(m.from)}</div><div>${escapeHtml(m.text)}</div>`;
     }
     box.appendChild(div);
   }
-  box.scrollTop = box.scrollHeight;
+  if(nearBottom) box.scrollTop = box.scrollHeight;
 }
 
-/** Единая отправка сообщения в чат (текст, бросок, приватное). */
+/** Единая отправка сообщения в чат (текст, приватное). */
 function postChatMessage(msg){
   state.chat.push(msg);
   if(state.chat.length>200) state.chat = state.chat.slice(-200);
   markLocalChange();
   broadcast({type:"chat", msg});
   renderChat();
-  if(msg.type==="roll" && msg.rollDetails) playDiceAnimation(msg.rollDetails, null);
+}
+
+/**
+ * Бросок кубика — эфемерное событие: всплывает анимацией ~3 секунды и исчезает,
+ * в ленту чата НЕ пишется и состояние не раздувает. Броски мастера сервер
+ * ретранслирует только мастеру.
+ */
+function sendRollEvent(details){
+  if(!me || !details) return;
+  const msg = {
+    id: "r_"+Date.now()+"_"+Math.random().toString(36).slice(2,6),
+    type: "roll", from: me.name, fromId: me.id, ts: Date.now(), color: me.color,
+    rollDetails: details
+  };
+  broadcast({type:"roll-event", msg});
+  playDiceAnimation(details, null);
 }
 
 function sendChat(){
   const inp = document.getElementById("chatInput");
   const text = inp.value.trim(); if(!text) return;
   inp.value="";
-  let msg;
   if(text.startsWith("/r ") || text.startsWith("/roll ")){
     const expr = text.replace(/^\/(r|roll)\s+/, "");
-    const res = rollDice(expr);
-    msg = { id:"m_"+Date.now()+"_"+Math.random().toString(36).slice(2,6), type:"roll", from:me.name, fromId:me.id, ts:Date.now(),
-            color:me.color, rollDetails: res };
-  } else if(text.startsWith("/w ") || text.startsWith("/whisper ")){
+    sendRollEvent(rollDice(expr));
+    return;
+  }
+  let msg;
+  if(text.startsWith("/w ") || text.startsWith("/whisper ")){
     const t = text.replace(/^\/(w|whisper)\s+/, "");
     msg = { id:"m_"+Date.now()+"_"+Math.random().toString(36).slice(2,6), type:"pm", from:me.name, fromId:me.id, ts:Date.now(),
             color:me.color, text:t, to:"master" };
