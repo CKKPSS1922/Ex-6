@@ -404,14 +404,20 @@ const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 50 * 1024 * 1
 
 // ---------- WebSocket ----------
 /**
- * Чат для конкретного подключения: приватные сообщения (pm) видит только мастер
- * и сам отправитель — остальным они не отдаются ни в реальном времени, ни в состоянии.
+ * Чат для конкретного подключения:
+ *  - приватные сообщения (pm) видит только мастер и сам отправитель;
+ *  - броски мастера видит только мастер (игроки — все броски друг друга).
  */
 function chatFor(ws){
   const chat = (gameState && Array.isArray(gameState.chat)) ? gameState.chat : [];
   if(ws && ws.role === "master") return chat;
   const pid = ws && ws.playerId;
-  return chat.filter(m=> !m || m.type !== "pm" || (pid && m.fromId === pid));
+  return chat.filter(m=>{
+    if(!m) return true;
+    if(pid && m.fromId === pid) return true;                       // свои — всё    if(m.type === "pm") return false;                              // чужие приватные — нет
+    if(m.type === "roll" && m.fromId === "master") return false;   // броски мастера — нет
+    return true;
+  });
 }
 function stateMessage(ws){
   const st = gameState ? Object.assign({}, gameState, { chat: chatFor(ws) }) : null;
@@ -508,9 +514,9 @@ wss.on("connection", async (ws)=>{
           if(gameState.chat.length > 200) gameState.chat = gameState.chat.slice(-200);
           touchState();
           markDirty(["chat"]);
-          if(m.msg.type === "pm"){
-            // Приватное сообщение: ретранслируем только мастеру (и на другие устройства
-            // отправителя). Остальные клиенты его не получают.
+          if(m.msg.type === "pm" || (m.msg.type === "roll" && (ws.role === "master" || m.msg.fromId === "master"))){
+            // Приватное (pm) или бросок мастера: ретранслируем только мастеру (и на другие
+            // устройства отправителя). Остальные клиенты этого не получают.
             const rawMsg = raw.toString();
             wss.clients.forEach(c=>{
               if(c === ws || c.readyState !== 1) return;
