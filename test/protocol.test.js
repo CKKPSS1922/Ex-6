@@ -8,7 +8,8 @@
  *  - новая сессия: свежее состояние мастера принимается, «воскрешение» чужими копиями блокируется;
  *  - presence-heartbeats НЕ двигают версию состояния (иначе client-state у мастера отклоняется);
  *  - музыка доезжает через state-patch независимо от версий;
- *  - slim-патч музыки (play/stop) не стирает треки.
+ *  - slim-патч музыки (play/stop) не стирает треки;
+ *  - учётные записи: первый пароль = имя героя, смена пароля, защита от чужих id и карточек.
  */
 const { spawn } = require("child_process");
 const path = require("path");
@@ -71,6 +72,14 @@ async function main(){
 
   const M = client(), B = client(), C = client();
   await M.open(); await B.open(); await C.open();
+  // Вход в учётные записи: мастер — по паролю, игроки — регистрация (пароль = имя героя)
+  M.send({ type:"auth", op:"login-master", password:"Ничтожество" });
+  B.send({ type:"auth", op:"register", charId:"b1", name:"Борис" });
+  C.send({ type:"auth", op:"register", charId:"c1", name:"Вита" });
+  await sleep(300);
+  check("мастер вошёл по паролю", (M.last("auth") || {}).ok === true);
+  check("игроки зарегистрированы (первый пароль = имя героя)",
+    (B.last("auth") || {}).ok === true && (C.last("auth") || {}).ok === true);
   M.send({ type:"presence", player:{ id:"master", name:"Мастер", role:"master", online:Date.now() } });
   B.send({ type:"presence", player:{ id:"b1", name:"Борис", role:"player", online:Date.now() } });
   C.send({ type:"presence", player:{ id:"c1", name:"Вита", role:"player", online:Date.now() } });
@@ -93,7 +102,9 @@ async function main(){
   check("игроки получили state-reset", C.ofType("state-reset").length > 0);
   check("мастер НЕ получил state-reset (он инициатор)", M.ofType("state-reset").length === 0);
   // мастер тут же выкладывает чистое состояние (как это делает newSession) — с НИЗКОЙ версией
-  M.send({ type:"client-state", state:{ board:{ w:800, h:600, gridSize:50 }, tokens:{}, players:{ master:{ id:"master", name:"Мастер", role:"master" } }, chat:[], music:{ tracks:[] } }, version:5, updatedAt:Date.now() });
+  M.send({ type:"client-state", state:{ board:{ w:800, h:600, gridSize:50 }, tokens:{},
+    players:{ master:{ id:"master", name:"Мастер", role:"master" } }, chat:[], music:{ tracks:[] },
+    characters:{ legacy1:{ id:"legacy1", name:"Леший" } } }, version:5, updatedAt:Date.now() });
   await sleep(400);
   const afterReset = C.last("server-state");
   check("свежее состояние мастера ПРИНЯТО после сброса",
@@ -158,6 +169,46 @@ async function main(){
   const chatLenAfter = (JSON.parse((await get("/api/save")).body || "{}").state || {chat:[]}).chat.length;
   check("броски не пишутся в состояние (" + chatLenBefore + " → " + chatLenAfter + ")", chatLenBefore === chatLenAfter);
 
+  // ---------- T8: учётные записи (пароль = имя героя, смена пароля) ----------
+  console.log("T8: учётные записи и пароли");
+  const D = client(); await D.open();
+  D.send({ type:"auth", op:"login", charId:"b1", password:"мимо" });
+  await sleep(250);
+  check("неверный пароль отклонён", (D.last("auth") || {}).ok === false);
+  // Миграция: у legacy1 учётки нет — первый пароль равен имени героя
+  D.send({ type:"auth", op:"login", charId:"legacy1", password:"Леший" });
+  await sleep(250);
+  check("первый вход по имени героя принят", (D.last("auth") || {}).ok === true);
+  D.send({ type:"auth", op:"set-password", password:"НовыйПароль7" });
+  await sleep(250);
+  check("пароль сменён", (D.last("auth") || {}).ok === true);
+  const D2 = client(); await D2.open();
+  D2.send({ type:"auth", op:"login", charId:"legacy1", password:"Леший" });
+  await sleep(250);
+  check("старое имя-пароль больше не работает", (D2.last("auth") || {}).ok === false);
+  D2.send({ type:"auth", op:"login", charId:"legacy1", password:"НовыйПароль7" });
+  await sleep(250);
+  check("новый пароль работает", (D2.last("auth") || {}).ok === true);
+  D2.send({ type:"auth", op:"register", charId:"b1", name:"Грабитель" });
+  await sleep(250);
+  check("чужой id занять нельзя", (D2.last("auth") || {}).ok === false);
+  // Чужую карточку не изменить (и без входа — тоже)
+  const D3 = client(); await D3.open();
+  D3.send({ type:"character", character:{ id:"b1", name:"Взломан" } });
+  await sleep(300);
+  const saveB = JSON.parse((await get("/api/save")).body || "{}");
+  check("чужая карточка не изменилась",
+    !((saveB.state || {}).characters && (saveB.state.characters["b1"] || {}).name === "Взломан"));
+  // Мастер: неверный пароль отклонён, верный принят
+  const D4 = client(); await D4.open();
+  D4.send({ type:"auth", op:"login-master", password:"мимо" });
+  await sleep(250);
+  check("неверный пароль мастера отклонён", (D4.last("auth") || {}).ok === false);
+  D4.send({ type:"auth", op:"login-master", password:"Ничтожество" });
+  await sleep(250);
+  check("мастер входит по паролю (можно сменить в игре)", (D4.last("auth") || {}).ok === true);
+
+  D.ws.close(); D2.ws.close(); D3.ws.close(); D4.ws.close();
   M.ws.close(); B.ws.close(); C.ws.close();
   server.kill();
 

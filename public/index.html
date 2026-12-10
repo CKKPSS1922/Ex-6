@@ -327,6 +327,43 @@
       <button class="btn ghost" onclick="closeModal('masterModal')">Отмена</button>
       <button class="btn primary" onclick="loginMaster()">Войти</button>
     </div>
+    <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5">
+      Пароль проверяется на сервере. Поменять его можно после входа — кнопка «🔑 Пароль» сверху.
+    </div>
+  </div>
+</div>
+
+<!-- ============ Модалка входа по паролю (учётная запись героя) ============ -->
+<div class="modal-bg" id="authModal">
+  <div class="modal">
+    <h3>🔑 Вход: <span id="authCharName">герой</span></h3>
+    <label>Пароль</label>
+    <input type="password" id="authPass" placeholder="Первый пароль — имя героя" />
+    <div class="err" id="authErr"></div>
+    <div class="row">
+      <button class="btn ghost" onclick="closeModal('authModal')">Отмена</button>
+      <button class="btn primary" onclick="submitAuthPass()">Войти</button>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5">
+      Персонаж = учётная запись. Первый пароль — имя героя; после входа поменяйте его
+      кнопкой «🔑 Пароль» сверху.
+    </div>
+  </div>
+</div>
+
+<!-- ============ Модалка смены пароля ============ -->
+<div class="modal-bg" id="passwordModal">
+  <div class="modal">
+    <h3>🔑 Смена пароля</h3>
+    <label>Новый пароль</label>
+    <input type="password" id="newPass1" placeholder="Минимум 3 символа" />
+    <label>Повторите</label>
+    <input type="password" id="newPass2" />
+    <div class="err" id="passErr"></div>
+    <div class="row">
+      <button class="btn ghost" onclick="closeModal('passwordModal')">Отмена</button>
+      <button class="btn primary" onclick="submitNewPassword()">Сохранить</button>
+    </div>
   </div>
 </div>
 
@@ -700,6 +737,7 @@
     <div class="spacer"></div>
     <div id="saveBadge" style="font-size:11px;color:var(--muted);margin-right:12px" title="Состояние игры сохраняется на сервере">💾 —</div>
     <div id="connBadge" style="font-size:11px;color:#7fd18a;margin-right:12px">🟡 подключение...</div>
+    <button class="tool-mini" onclick="openPasswordModal()" title="Сменить пароль учётной записи">🔑 Пароль</button>
     <button class="tool-mini" onclick="switchRole()">🚪 Выйти</button>
   </div>
 
@@ -944,7 +982,6 @@
    ===================================================================== */
 
 // ---------- Константы ----------
-const MASTER_PASSWORD = "Ничтожество";
 const STORE_KEY = "vrata_sudby_state_v1";
 const META_KEY  = "vrata_sudby_meta_v1";      // {version, updatedAt} — версия локальной копии
 const IDENT_KEY = "vrata_sudby_identity_v1";  // {id, code, name} — кто я на этом устройстве
@@ -1057,6 +1094,28 @@ function setIdentity(ident){
 function clearIdentity(){
   try{ localStorage.removeItem(IDENT_KEY); }catch(e){}
 }
+
+// ---------- Учётные записи (вход по паролю) ----------
+let _sessionToken = null;   // токен сессии для мгновенного переподключения
+let _authCb = null;         // колбэк на текущий auth-запрос
+let pendingChar = null;     // персонаж, для которого ждём пароль
+let pendingRegister = null; // собранная карточка нового героя (если учётка уже есть)
+
+function authRequest(payload, cb){
+  _authCb = cb || null;
+  const raw = JSON.stringify(Object.assign({ type:"auth" }, payload));
+  if(ws && wsReady){ try{ ws.send(raw); }catch(e){} }
+  else if(ws){ wsQueue.push(raw); }
+}
+function rememberSession(id, code, name, token){
+  if(token) _sessionToken = token;
+  setIdentity(Object.assign({ id, code, name }, _sessionToken ? { token: _sessionToken } : {}));
+}
+function clearSessionToken(){
+  _sessionToken = null;
+  const ident = getIdentity();
+  if(ident){ delete ident.token; setIdentity(ident); }
+}
 function makeCode(){
   const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let s = "";
@@ -1102,13 +1161,28 @@ function connectWS(){
     wsReady = true;
     wsReconnectDelay = 1000;
     updateConnBadge(true);
-    // Отправим накопленное
-    while(wsQueue.length){ try{ ws.send(wsQueue.shift()); }catch(e){} }
-    // Попросим актуальное состояние
+    // Попросим актуальное состояние (чтение открыто и без входа)
     try{ ws.send(JSON.stringify({type:"hello"})); }catch(e){}
-    // Если у нас уже есть роль (переподключение) — заявим о своём присутствии
-    if(me){
-      try{ ws.send(JSON.stringify({type:"presence", player: state.players[me.id]})); }catch(e){}
+    const ident = getIdentity();
+    const tok = _sessionToken || (ident && ident.token);
+    if(me && tok){
+      // Восстановим сессию по токену; очередь отправим после подтверждения
+      authRequest({ op:"resume", token: tok }, (r)=>{
+        if(r && r.ok){
+          const i2 = getIdentity();
+          if(i2) rememberSession(i2.id, i2.code, i2.name, r.token);
+          flushWsQueue();
+          if(me){ try{ ws.send(JSON.stringify({type:"presence", player: state.players[me.id]})); }catch(e){} }
+        } else {
+          flushWsQueue();
+          showNotice("Сессия истекла — войдите снова по паролю");
+        }
+      });
+    } else {
+      flushWsQueue();
+      if(me){
+        try{ ws.send(JSON.stringify({type:"presence", player: state.players[me.id]})); }catch(e){}
+      }
     }
   };
   ws.onmessage = (e)=>{
@@ -1116,6 +1190,9 @@ function connectWS(){
   };
   ws.onclose = ()=>{ wsReady=false; updateConnBadge(false); scheduleReconnect(); };
   ws.onerror = ()=>{ try{ ws.close(); }catch(e){} };
+}
+function flushWsQueue(){
+  while(wsQueue.length){ try{ ws.send(wsQueue.shift()); }catch(e){ wsQueue.shift(); } }
 }
 function scheduleReconnect(){
   setTimeout(connectWS, wsReconnectDelay);
@@ -1151,6 +1228,13 @@ let _seenChatIds = new Set();  // id уже обработанных сообщ�
 function handleMessage(m){
   if(!m || !m.type) return;
   switch(m.type){
+    // Ответ на вход / смену пароля
+    case "auth": {
+      const cb = _authCb;
+      _authCb = null;
+      if(cb) cb(m);
+      break;
+    }
     // Сервер отдаёт состояние: он источник правды, но если у нас копия свежее — предлагаем её
     case "server-state": {
       const sv = parseInt(m.version) || 0;
@@ -1466,7 +1550,7 @@ function updateResumeBox(){
     b.className = "btn" + (it.primary ? " primary" : "");
     b.textContent = it.label;
     b.title = "Войти этим персонажем — карточка подтянется автоматически";
-    b.onclick = ()=> enterGameAs(it.ch);
+    b.onclick = ()=> promptCharPassword(it.ch);
     list.appendChild(b);
   });
   box.style.display = "block";
@@ -1542,7 +1626,7 @@ function tryResumeFromLink(){
   if(!code || me) return false;
   const ch = findCharacter(code);
   if(!ch){ console.warn("[resume] персонаж по ссылке не найден:", code); return false; }
-  enterGameAs(ch);
+  promptCharPassword(ch);   // даже по личной ссылке нужен пароль учётной записи
   return true;
 }
 
@@ -1611,13 +1695,83 @@ function closeModal(id){ document.getElementById(id).classList.remove("show"); }
 
 function loginMaster(){
   const pass = document.getElementById("masterPass").value;
-  if(pass !== MASTER_PASSWORD){
-    document.getElementById("masterErr").textContent = "Неверный пароль. Ты не достоин.";
+  // Пароль мастера проверяет сервер (хранится хешем, меняется кнопкой «🔑 Пароль»)
+  authRequest({ op:"login-master", password: pass }, (r)=>{
+    if(!r || !r.ok){
+      document.getElementById("masterErr").textContent = (r && r.error) || "Неверный пароль. Ты не достоин.";
+      return;
+    }
+    rememberSession("master", null, "Мастер", r.token);
+    role = "master";
+    me = { id:"master", name:"Мастер", color:"#c9a24a", role:"master" };
+    enterApp();
+  });
+}
+
+// ---------- Вход по паролю героя (учётная запись = персонаж) ----------
+function promptCharPassword(ch){
+  pendingChar = ch;
+  const el = document.getElementById("authCharName");
+  if(el) el.textContent = (ch && (ch.name || (ch.charSheet && ch.charSheet.name))) || "герой";
+  document.getElementById("authErr").textContent = "";
+  const inp = document.getElementById("authPass");
+  inp.value = "";
+  document.getElementById("authModal").classList.add("show");
+  inp.focus();
+}
+
+function submitAuthPass(){
+  const ch = pendingChar;
+  const pass = document.getElementById("authPass").value;
+  const finish = (token)=>{
+    if(token) _sessionToken = token;
+    closeModal("authModal");
+    if(pendingRegister){
+      // Новый герой, у которого учётка уже была (например, после «Новой сессии»)
+      const reg = pendingRegister; pendingRegister = null; pendingChar = null;
+      me = reg.me; charSheet = reg.me.charSheet; role = "player";
+      rememberSession(me.id, me.code, me.name, token);
+      enterApp();
+      return;
+    }
+    if(!ch) return;
+    pendingChar = null;
+    enterGameAs(ch);
+    if(token){ const i = getIdentity(); if(i) rememberSession(i.id, i.code, i.name, token); }
+  };
+  if(pendingRegister){
+    authRequest({ op:"login", charId: pendingRegister.me.id, password: pass }, (r)=>{
+      if(!r || !r.ok){ document.getElementById("authErr").textContent = (r && r.error) || "Неверный пароль"; return; }
+      finish(r.token);
+    });
     return;
   }
-  role = "master";
-  me = { id:"master", name:"Мастер", color:"#c9a24a", role:"master" };
-  enterApp();
+  if(!ch) return;
+  authRequest({ op:"login", charId: ch.id, password: pass }, (r)=>{
+    if(!r || !r.ok){ document.getElementById("authErr").textContent = (r && r.error) || "Неверный пароль"; return; }
+    finish(r.token);
+  });
+}
+
+// ---------- Смена пароля ----------
+function openPasswordModal(){
+  document.getElementById("newPass1").value = "";
+  document.getElementById("newPass2").value = "";
+  document.getElementById("passErr").textContent = "";
+  document.getElementById("passwordModal").classList.add("show");
+  document.getElementById("newPass1").focus();
+}
+
+function submitNewPassword(){
+  const p1 = document.getElementById("newPass1").value;
+  const p2 = document.getElementById("newPass2").value;
+  if(p1.length < 3){ document.getElementById("passErr").textContent = "Минимум 3 символа"; return; }
+  if(p1 !== p2){ document.getElementById("passErr").textContent = "Пароли не совпадают"; return; }
+  authRequest({ op:"set-password", password: p1 }, (r)=>{
+    if(!r || !r.ok){ document.getElementById("passErr").textContent = (r && r.error) || "Не удалось сменить пароль"; return; }
+    closeModal("passwordModal");
+    showNotice("Пароль изменён — не забудьте его 👍");
+  });
 }
 
 // --- Character Sheet Helpers ---
@@ -1890,7 +2044,19 @@ async function loginPlayer(){
     charSheet: sheet
   };
   setIdentity({ id: id, code: code, name: sheet.name });
-  enterApp();
+  // Создаём учётную запись на сервере: первый пароль = имя героя
+  authRequest({ op:"register", charId: id, name: sheet.name }, (r)=>{
+    if(r && r.ok){
+      rememberSession(id, code, sheet.name, r.token);
+      enterApp();
+    } else if(r && r.exists){
+      // Учётка уже есть (например, этот герой был создан раньше) — вход по паролю
+      pendingRegister = { me: me };
+      promptCharPassword({ id: id, name: sheet.name });
+    } else {
+      document.getElementById("playerErr").textContent = (r && r.error) || "Не удалось создать учётную запись";
+    }
+  });
 }
 
 // === Character Sheet UI Handlers ===
@@ -4529,6 +4695,7 @@ function showNotice(text){
 async function switchRole(){
   const ok = await dlgConfirm("🚪 Выйти из игры", "Вернуться в главное меню? Если вы последний участник — сессия обнулится через 30 секунд.");
   if(!ok) return;
+  clearSessionToken();   // при выходе сессия закрывается — вход снова по паролю
   // Сообщаем другим вкладкам об уходе
   if(me){
     const msg = { id:"m_"+Date.now(), type:"system", text:`${me.name} покинул игру`, ts:Date.now() };
@@ -4575,6 +4742,8 @@ async function switchRole(){
 
 // keyboard enter in modals
 document.getElementById("masterPass").addEventListener("keydown",e=>{ if(e.key==="Enter") loginMaster(); });
+document.getElementById("authPass").addEventListener("keydown",e=>{ if(e.key==="Enter") submitAuthPass(); });
+document.getElementById("newPass2").addEventListener("keydown",e=>{ if(e.key==="Enter") submitNewPassword(); });
 document.getElementById("csName")?.addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); submitPlayerModal(); } });
 // Esc для диалогов
 document.addEventListener("keydown",e=>{
